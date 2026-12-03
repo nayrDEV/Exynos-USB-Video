@@ -4,7 +4,7 @@ Espelhamento de vídeo **ultra-low latency** via **USB 2.0 (480 Mbps)** criado e
 
 > **Versão Beta `0.1.0-beta` — Escopo atual:**
 > - **Apenas vídeo + controles (mouse, teclado e gamepad)** — **sem áudio** nesta beta (o cabeçalho binário já reserva o pacote `0x03` para áudio futuro).
-> - **Requer um receptor ativo** rodando no PC (**Linux AppImage**, **Windows 7+ `.exe`**) ou em um dongle dedicado (**Radxa ZERO 3W**).
+> - **Atualmente precisa de um PC** rodando o receptor (**Linux AppImage** ou **Windows 7+ `.exe`**).
 > - **Zero Root no Android** — usa apenas **Shizuku (`uid=2000`)**.
 > - **Verificação estrita de hardware:** o app valida na inicialização tanto o SoC Samsung Exynos (`Build.SOC_MODEL` / `s5e*`) quanto o renderizador EGL contendo `"Xclipse"`, recusando aparelhos incompatíveis de forma limpa.
 
@@ -48,15 +48,14 @@ Em vez de usar `adb forward` + TCP/IP + captura de tela via CPU (que gera atraso
   5. Barramento USB 2.0 High-Speed (480 Mbps) — AOA 2.0 Raw Bulk (sem TCP/IP, sem adbd)
        │
        ▼
-[RECEPTOR — C11 Puro (Linux AppImage / Windows 7+ .exe / Radxa ZERO 3W)]
+[RECEPTOR — C11 Puro no PC (Linux AppImage / Windows 7+ .exe)]
   6. Motor libusb Assíncrono (8 URBs de 64 KiB em voo simultâneo = 512 KiB)
        • Reassembla pacotes "EXDX"; detecta lacuna de seq -> dispara IDR via Bulk OUT
        ▼
   7. Decodificador Dedicado em Hardware (Decode-All / Present-Latest)
-       • Linux (ThinkPad AMD Vega 8): FFmpeg VA-API (LOW_DELAY, 1 thread HW)
-       • Windows 8/10/11:             FFmpeg D3D11VA (mesmo ID3D11Device da renderização)
-       • Windows 7 SP1:               FFmpeg DXVA2 -> fallback CPU AVX2/SSE4 slice-thread
-       • Radxa ZERO 3W (RK3566):      Rockchip MPP (rkvdec, immediate_out=1)
+       • Linux (ex.: AMD Vega 8 / VA-API): FFmpeg VA-API (LOW_DELAY, 1 thread HW)
+       • Windows 8/10/11:                  FFmpeg D3D11VA (mesmo ID3D11Device da renderização)
+       • Windows 7 SP1:                    FFmpeg DXVA2 -> fallback CPU AVX2/SSE4 slice-thread
        • Todos os P-frames são decodificados em ordem (~1–2 ms) para manter referência
          limpa, mas o slot de exibição tem profundidade 1 (Latest-Frame-Wins): quadros
          atrasados são descartados antes de ir para a tela.
@@ -65,10 +64,9 @@ Em vez de usar `adb forward` + TCP/IP + captura de tela via CPU (que gera atraso
        • Linux:   VA-API -> DRM_PRIME -> EGLImageKHR -> Shader GLES3 (VSync OFF, wakeup 0 ms)
        • Windows: D3D11VA -> ID3D11VideoContext::VideoProcessorBlt (sem precisar de d3dcompiler)
                   ou D3D9Ex StretchRect (Win7 limpo) -> Present imediato (tearing/flip-discard)
-       • Radxa:   DMA-BUF NV12 direto no plano DRM/KMS HDMI (sem gerenciador de janelas)
 
 [CANAL DE RETORNO HID HÍBRIDO — Receptor -> Celular]
-  • Gamepads (SDL2 / XInput / evdev) ──► AOA 2.0 Kernel HID (EP0 54–57) -> cria controle
+  • Gamepads (SDL2 / XInput) ──► AOA 2.0 Kernel HID (EP0 54–57) -> cria controle
     real `uhid` no kernel Android (reconhecido nativamente por emuladores de Switch!)
   • Mouse e Teclado ──► USB Bulk OUT ("EXDX") -> Shizuku `InputManagerGlobal.injectInputEvent`
 ```
@@ -127,17 +125,15 @@ Exynos-USB-Video/
 │           ├── UsbAttachActivity.kt          # Gatilho transparente de 0ms ao conectar USB
 │           ├── MainActivity.kt               # Painel de status, bitrate, VBR/CBR e toggle 16:9
 │           └── SelfTest.kt                   # Autoteste via ADB app_process
-├── linux-receiver/                     # Receptor unificado em C11 (ThinkPad Beta & Radxa Prod)
-│   ├── CMakeLists.txt                  # -DTARGET_DESKTOP=ON (VA-API) / -DTARGET_RADXA=ON (RKMPP)
+├── linux-receiver/                     # Receptor em C11 para Linux Desktop (VA-API + EGL DMA-BUF)
+│   ├── CMakeLists.txt                  # Build otimizado -O3 (-DTARGET_DESKTOP=ON)
 │   ├── include/protocol.h              # Protocolo binário "EXDX" (24 bytes LE)
 │   ├── udev/99-exynos-custom-dex.rules # Permissões USB sem root no Linux
 │   ├── scripts/
-│   │   ├── build_appimage.sh           # Empacotador do AppImage x86_64
-│   │   └── edid_probe.sh               # Leitura de EDID HDMI no Radxa
+│   │   └── build_appimage.sh           # Empacotador do AppImage x86_64
 │   └── src/
 │       ├── main.c, aoa_handshake.c, usb_stream.c
-│       ├── decoder_vaapi.c             # ThinkPad/Linux: VA-API + EGL DMA-BUF + GLES3
-│       ├── decoder_rkmpp.c             # Radxa ZERO 3W: Rockchip MPP + DRM/KMS direto
+│       ├── decoder_vaapi.c             # Linux: VA-API + EGL DMA-BUF + GLES3
 │       └── input_forwarder.c           # Mouse/Teclado Bulk OUT + Gamepad AOA Kernel HID
 └── windows-receiver/                   # Receptor standalone em C11 para Windows 7 SP1 – Windows 11
     ├── build_windows.sh                # Cross-compile estático (-O3 -flto, 2.2 MB, 0 DLLs)
@@ -155,7 +151,7 @@ Exynos-USB-Video/
 > **Pré-requisitos:**
 > - Smartphone Samsung Galaxy com **Exynos + GPU Xclipse** (ex.: Galaxy A55, A56, S22/S24 Exynos).
 > - Cabo USB-C de dados (mesmo USB 2.0 comum — cabos só de carregamento não funcionam).
-> - Um PC com **Linux** ou **Windows 7 SP1+** (ou Radxa ZERO 3W) rodando o receptor.
+> - Atualmente precisa de um **PC com Linux ou Windows 7 SP1+** rodando o receptor.
 
 ### Parte 1 — Preparando o Celular (Uma Única Vez)
 
@@ -238,11 +234,6 @@ Exynos-USB-Video/
   cmake -S linux-receiver -B linux-receiver/build -G Ninja -DTARGET_DESKTOP=ON
   cmake --build linux-receiver/build
   ./linux-receiver/scripts/build_appimage.sh
-  ```
-- **Radxa ZERO 3W (RK3566 RKMPP + DRM/KMS):**
-  ```bash
-  cmake -S linux-receiver -B linux-receiver/build-radxa -G Ninja -DTARGET_RADXA=ON
-  cmake --build linux-receiver/build-radxa
   ```
 - **Windows 7+ x64 (Cross-compile via LLVM-MinGW):**
   ```bash
