@@ -34,6 +34,11 @@ class PrivilegedDisplayService : IPrivilegedDisplayService.Stub {
     companion object {
         private const val TAG = "PrivDisplaySvc"
         private const val INJECT_INPUT_EVENT_MODE_ASYNC = 0
+
+        const val DISPLAY_MODE_NATIVE = 0
+        const val DISPLAY_MODE_16X9 = 1
+        const val DISPLAY_MODE_CUSTOM_DESKTOP = 2
+        const val DESKTOP_TABLET_DPI = 260 // 1080x1920 @ 260dpi -> 665x1181dp (sw600dp+ Tablet UI)
     }
 
     private val appContext: Context?
@@ -46,8 +51,15 @@ class PrivilegedDisplayService : IPrivilegedDisplayService.Stub {
     private var injectInputMethod: Method? = null
     private var setDisplayIdMethod: Method? = null
     private var mouseDownTimeMs: Long = 0L
+
     @Volatile
-    private var isForced16x9: Boolean = false
+    private var activeDisplayMode: Int = DISPLAY_MODE_NATIVE
+    private var savedFreeformSetting: String? = null
+    private var savedResizableSetting: String? = null
+    private var savedNonResizableSetting: String? = null
+    private var savedAccelRotation: String? = null
+    private var savedSeHomePortraitOnly: String? = null
+    private var savedMultiWindowMenu: String? = null
 
     constructor() {
         appContext = null
@@ -69,7 +81,7 @@ class PrivilegedDisplayService : IPrivilegedDisplayService.Stub {
         }
         resolveInputManager()
         Runtime.getRuntime().addShutdownHook(Thread {
-            if (isForced16x9) {
+            if (activeDisplayMode != DISPLAY_MODE_NATIVE) {
                 restoreNativeDisplay()
             }
         })
@@ -401,62 +413,82 @@ class PrivilegedDisplayService : IPrivilegedDisplayService.Stub {
         return st
     }
 
-    override fun setAspectMode(force16x9: Boolean): Int {
+    override fun setDisplayMode(mode: Int): Int {
         synchronized(lock) {
-            if (!force16x9) {
-                restoreNativeDisplayLocked()
+            if (mode == DISPLAY_MODE_NATIVE) {
+                restoreNativeDisplayLocked(force = true)
                 return 0
             }
 
-            // SmartView-style 16:9 (1920x1080 landscape):
-            // 1. Force logical display to 1080x1920 (exact 16:9 on 1080p OLED width)
-            // 2. Lock landscape rotation (ROTATION_90 = 1) so mirrored output is 1920x1080
+            val isDesktop = (mode == DISPLAY_MODE_CUSTOM_DESKTOP)
+
+            // 1. Save original desktop/rotation settings once before modifying
+            if (activeDisplayMode != DISPLAY_MODE_CUSTOM_DESKTOP && isDesktop) {
+                savedFreeformSetting = readSetting("global", "enable_freeform_support")
+                savedResizableSetting = readSetting("global", "force_resizable_activities")
+                savedNonResizableSetting = readSetting("global", "enable_non_resizable_multi_window")
+                savedAccelRotation = readSetting("system", "accelerometer_rotation")
+                savedSeHomePortraitOnly = readSetting("global", "sehome_portrait_mode_only")
+                savedMultiWindowMenu = readSetting("global", "multi_window_menu_in_full_screen")
+            }
+
+            // 2. Apply 16:9 1080x1920 size + lock landscape (ROTATION_90 => 1920x1080)
             var sizeOk = false
             try {
                 val wmgClass = Class.forName("android.view.WindowManagerGlobal")
                 val iwm = wmgClass.getMethod("getWindowManagerService").invoke(null)
                 if (iwm != null) {
-                    val setForced = iwm.javaClass.getMethod(
+                    iwm.javaClass.getMethod(
                         "setForcedDisplaySize",
                         Int::class.javaPrimitiveType,
                         Int::class.javaPrimitiveType,
                         Int::class.javaPrimitiveType
-                    )
-                    setForced.invoke(iwm, Display.DEFAULT_DISPLAY, 1080, 1920)
+                    ).invoke(iwm, Display.DEFAULT_DISPLAY, 1080, 1920)
                     sizeOk = true
 
-                    // Freeze rotation to ROTATION_90 (landscape 1920x1080)
-                    try {
-                        iwm.javaClass.getMethod(
-                            "freezeDisplayRotation",
-                            Int::class.javaPrimitiveType,
-                            Int::class.javaPrimitiveType,
-                            String::class.java
-                        ).invoke(iwm, Display.DEFAULT_DISPLAY, Surface.ROTATION_90, "exynos-16x9")
-                    } catch (_: Throwable) {
-                        try {
-                            iwm.javaClass.getMethod(
-                                "freezeRotation",
-                                Int::class.javaPrimitiveType
-                            ).invoke(iwm, Surface.ROTATION_90)
-                        } catch (_: Throwable) {
-                            runShellCmd("wm", "user-rotation", "lock", "1")
-                        }
+                    if (isDesktop) {
+                        applyForcedDensity(iwm, DESKTOP_TABLET_DPI)
+                    } else {
+                        clearForcedDensity(iwm)
                     }
+
+                    freezeLandscapeRotation(iwm)
                 }
             } catch (t: Throwable) {
-                Log.w(TAG, "IWindowManager 16:9 reflection fallback -> wm shell: ${t.message}")
+                Log.w(TAG, "IWindowManager display mode reflection fallback -> wm shell: ${t.message}")
             }
 
             if (!sizeOk) {
                 val r1 = runShellCmd("wm", "size", "1080x1920")
+                if (isDesktop) {
+                    runShellCmd("wm", "density", DESKTOP_TABLET_DPI.toString())
+                } else {
+                    runShellCmd("wm", "density", "reset")
+                }
                 runShellCmd("wm", "user-rotation", "lock", "1")
                 sizeOk = (r1 == 0)
             }
 
+            // 3. In Custom Desktop mode, unlock One UI landscape shell + freeform floating windows
+            if (isDesktop) {
+                runShellCmd("settings", "put", "global", "sehome_portrait_mode_only", "0")
+                runShellCmd("settings", "put", "global", "multi_window_menu_in_full_screen", "1")
+                runShellCmd("settings", "put", "global", "enable_freeform_support", "1")
+                runShellCmd("settings", "put", "global", "force_resizable_activities", "1")
+                runShellCmd("settings", "put", "global", "enable_non_resizable_multi_window", "1")
+                runShellCmd("settings", "put", "system", "accelerometer_rotation", "1")
+                runShellCmd("settings", "put", "system", "user_rotation", "1")
+            } else if (activeDisplayMode == DISPLAY_MODE_CUSTOM_DESKTOP) {
+                restoreDesktopSettingsOnly()
+            }
+
             if (sizeOk) {
-                isForced16x9 = true
-                Log.i(TAG, "SmartView 16:9 mode ENABLED (1920x1080 landscape)")
+                activeDisplayMode = mode
+                Log.i(
+                    TAG,
+                    if (isDesktop) "Custom Desktop Mode ENABLED (1920x1080 @ ${DESKTOP_TABLET_DPI}dpi One UI Tablet)"
+                    else "SmartView 16:9 Mode ENABLED (1920x1080 @ native DPI)"
+                )
                 return 0
             }
             return -1
@@ -465,12 +497,12 @@ class PrivilegedDisplayService : IPrivilegedDisplayService.Stub {
 
     override fun restoreNativeDisplay() {
         synchronized(lock) {
-            restoreNativeDisplayLocked()
+            restoreNativeDisplayLocked(force = true)
         }
     }
 
-    private fun restoreNativeDisplayLocked() {
-        if (!isForced16x9) return
+    private fun restoreNativeDisplayLocked(force: Boolean) {
+        if (!force && activeDisplayMode == DISPLAY_MODE_NATIVE) return
         var restored = false
         try {
             val wmgClass = Class.forName("android.view.WindowManagerGlobal")
@@ -478,20 +510,9 @@ class PrivilegedDisplayService : IPrivilegedDisplayService.Stub {
             if (iwm != null) {
                 iwm.javaClass.getMethod("clearForcedDisplaySize", Int::class.javaPrimitiveType)
                     .invoke(iwm, Display.DEFAULT_DISPLAY)
+                clearForcedDensity(iwm)
+                thawLandscapeRotation(iwm)
                 restored = true
-                try {
-                    iwm.javaClass.getMethod(
-                        "thawDisplayRotation",
-                        Int::class.javaPrimitiveType,
-                        String::class.java
-                    ).invoke(iwm, Display.DEFAULT_DISPLAY, "exynos-native")
-                } catch (_: Throwable) {
-                    try {
-                        iwm.javaClass.getMethod("thawRotation").invoke(iwm)
-                    } catch (_: Throwable) {
-                        runShellCmd("wm", "user-rotation", "free")
-                    }
-                }
             }
         } catch (t: Throwable) {
             Log.w(TAG, "IWindowManager restore fallback -> wm shell: ${t.message}")
@@ -499,10 +520,106 @@ class PrivilegedDisplayService : IPrivilegedDisplayService.Stub {
 
         if (!restored) {
             runShellCmd("wm", "size", "reset")
+            runShellCmd("wm", "density", "reset")
             runShellCmd("wm", "user-rotation", "free")
         }
-        isForced16x9 = false
-        Log.i(TAG, "Restored native Galaxy display resolution & auto-rotation")
+
+        restoreDesktopSettingsOnly()
+        activeDisplayMode = DISPLAY_MODE_NATIVE
+        Log.i(TAG, "Restored native Galaxy display resolution, DPI, rotation, and windowing flags")
+    }
+
+    private fun restoreDesktopSettingsOnly() {
+        restoreSetting("global", "sehome_portrait_mode_only", savedSeHomePortraitOnly)
+        restoreSetting("global", "multi_window_menu_in_full_screen", savedMultiWindowMenu)
+        restoreSetting("global", "enable_freeform_support", savedFreeformSetting)
+        restoreSetting("global", "force_resizable_activities", savedResizableSetting)
+        restoreSetting("global", "enable_non_resizable_multi_window", savedNonResizableSetting)
+        restoreSetting("system", "accelerometer_rotation", savedAccelRotation)
+        savedSeHomePortraitOnly = null
+        savedMultiWindowMenu = null
+        savedFreeformSetting = null
+        savedResizableSetting = null
+        savedNonResizableSetting = null
+        savedAccelRotation = null
+    }
+
+    private fun applyForcedDensity(iwm: Any, dpi: Int) {
+        try {
+            iwm.javaClass.getMethod(
+                "setForcedDisplayDensityForUser",
+                Int::class.javaPrimitiveType,
+                Int::class.javaPrimitiveType,
+                Int::class.javaPrimitiveType
+            ).invoke(iwm, Display.DEFAULT_DISPLAY, dpi, 0)
+        } catch (_: Throwable) {
+            runShellCmd("wm", "density", dpi.toString())
+        }
+    }
+
+    private fun clearForcedDensity(iwm: Any) {
+        try {
+            iwm.javaClass.getMethod(
+                "clearForcedDisplayDensityForUser",
+                Int::class.javaPrimitiveType,
+                Int::class.javaPrimitiveType
+            ).invoke(iwm, Display.DEFAULT_DISPLAY, 0)
+        } catch (_: Throwable) {
+            runShellCmd("wm", "density", "reset")
+        }
+    }
+
+    private fun freezeLandscapeRotation(iwm: Any) {
+        try {
+            iwm.javaClass.getMethod(
+                "freezeDisplayRotation",
+                Int::class.javaPrimitiveType,
+                Int::class.javaPrimitiveType,
+                String::class.java
+            ).invoke(iwm, Display.DEFAULT_DISPLAY, Surface.ROTATION_90, "exynos-desktop")
+        } catch (_: Throwable) {
+            try {
+                iwm.javaClass.getMethod("freezeRotation", Int::class.javaPrimitiveType)
+                    .invoke(iwm, Surface.ROTATION_90)
+            } catch (_: Throwable) {
+                runShellCmd("wm", "user-rotation", "lock", "1")
+            }
+        }
+    }
+
+    private fun thawLandscapeRotation(iwm: Any) {
+        try {
+            iwm.javaClass.getMethod(
+                "thawDisplayRotation",
+                Int::class.javaPrimitiveType,
+                String::class.java
+            ).invoke(iwm, Display.DEFAULT_DISPLAY, "exynos-native")
+        } catch (_: Throwable) {
+            try {
+                iwm.javaClass.getMethod("thawRotation").invoke(iwm)
+            } catch (_: Throwable) {
+                runShellCmd("wm", "user-rotation", "free")
+            }
+        }
+    }
+
+    private fun readSetting(namespace: String, key: String): String? {
+        return try {
+            val p = ProcessBuilder("settings", "get", namespace, key).redirectErrorStream(true).start()
+            val v = p.inputStream.bufferedReader().use { it.readText().trim() }
+            p.waitFor()
+            if (v.isEmpty() || v == "null") null else v
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun restoreSetting(namespace: String, key: String, saved: String?) {
+        if (saved != null) {
+            runShellCmd("settings", "put", namespace, key, saved)
+        } else {
+            runShellCmd("settings", "delete", namespace, key)
+        }
     }
 
     private fun runShellCmd(vararg args: String): Int {

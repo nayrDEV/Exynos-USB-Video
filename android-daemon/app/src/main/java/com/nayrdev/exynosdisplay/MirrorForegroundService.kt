@@ -38,6 +38,7 @@ class MirrorForegroundService : Service() {
         const val ACTION_STOP = "com.nayrdev.exynosdisplay.ACTION_STOP"
         const val ACTION_TOGGLE_BENCHMARK = "com.nayrdev.exynosdisplay.ACTION_TOGGLE_BENCHMARK"
         const val ACTION_UPDATE_SETTINGS = "com.nayrdev.exynosdisplay.ACTION_UPDATE_SETTINGS"
+        const val ACTION_RESET_NATIVE = "com.nayrdev.exynosdisplay.ACTION_RESET_NATIVE"
         const val EXTRA_BITRATE_MBPS = "extra_bitrate_mbps"
 
         @Volatile
@@ -51,7 +52,7 @@ class MirrorForegroundService : Service() {
         var configuredUseVbr: Boolean = true
 
         @Volatile
-        var configuredForce16x9: Boolean = false
+        var configuredDisplayMode: Int = PrivilegedDisplayService.DISPLAY_MODE_NATIVE
     }
 
     data class StreamTelemetry(
@@ -62,7 +63,7 @@ class MirrorForegroundService : Service() {
         val fps: Int = 0,
         val bitrateMbps: Int = 100,
         val useVbr: Boolean = true,
-        val force16x9: Boolean = false,
+        val displayMode: Int = PrivilegedDisplayService.DISPLAY_MODE_NATIVE,
         val codecName: String = "",
         val framesSent: Long = 0,
         val benchmarkVisible: Boolean = false
@@ -137,6 +138,25 @@ class MirrorForegroundService : Service() {
             ACTION_UPDATE_SETTINGS -> {
                 if (isStreaming.get()) {
                     worker.execute { applyLiveSettingsChange() }
+                } else {
+                    currentState = currentState.copy(displayMode = configuredDisplayMode)
+                }
+                return START_NOT_STICKY
+            }
+
+            ACTION_RESET_NATIVE -> {
+                configuredDisplayMode = PrivilegedDisplayService.DISPLAY_MODE_NATIVE
+                worker.execute {
+                    val priv = shizukuBridge.service ?: shizukuBridge.bindBlocking(3000L)
+                    try {
+                        priv?.restoreNativeDisplay()
+                    } catch (_: Throwable) {
+                    }
+                    if (isStreaming.get()) {
+                        applyLiveSettingsChange()
+                    } else {
+                        updateState(active = false, status = "Restored native 1080x2340 @ 450 DPI")
+                    }
                 }
                 return START_NOT_STICKY
             }
@@ -200,12 +220,12 @@ class MirrorForegroundService : Service() {
             return
         }
 
-        if (configuredForce16x9) {
+        if (configuredDisplayMode != PrivilegedDisplayService.DISPLAY_MODE_NATIVE) {
             try {
-                priv.setAspectMode(true)
-                Thread.sleep(250) // Let SurfaceFlinger commit 1920x1080 landscape geometry
+                priv.setDisplayMode(configuredDisplayMode)
+                Thread.sleep(350) // Let One UI commit 1920x1080 / 260 DPI landscape layout
             } catch (t: Throwable) {
-                Log.w(TAG, "Failed enabling SmartView 16:9 mode: ${t.message}")
+                Log.w(TAG, "Failed enabling display mode $configuredDisplayMode: ${t.message}")
             }
         }
 
@@ -364,10 +384,10 @@ class MirrorForegroundService : Service() {
         val aoa = transport ?: return
 
         try {
-            priv.setAspectMode(configuredForce16x9)
-            Thread.sleep(250)
+            priv.setDisplayMode(configuredDisplayMode)
+            Thread.sleep(350)
         } catch (t: Throwable) {
-            Log.w(TAG, "Live aspect mode switch warning: ${t.message}")
+            Log.w(TAG, "Live display mode switch warning: ${t.message}")
         }
 
         val info = try {
@@ -471,7 +491,7 @@ class MirrorForegroundService : Service() {
             fps = fps,
             bitrateMbps = configuredBitrateMbps,
             useVbr = configuredUseVbr,
-            force16x9 = configuredForce16x9,
+            displayMode = configuredDisplayMode,
             codecName = codecName,
             framesSent = encoder?.framesEncoded?.get() ?: 0L,
             benchmarkVisible = benchmarkOverlay.isShowing

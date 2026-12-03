@@ -47,6 +47,7 @@ class MainActivity : Activity() {
     private lateinit var rcModeBtn: Button
     private lateinit var benchBtn: Button
     private lateinit var startStopBtn: Button
+    private lateinit var resetDisplayBtn: Button
 
     private val bitrateOptions = intArrayOf(60, 80, 100, 120)
     private var bitrateIdx = 2 // Default 100 Mbps VBR (120 Mbps max)
@@ -196,7 +197,8 @@ class MainActivity : Activity() {
         }
 
         aspectBtn = makeButton("Display Mode: Native Orientation", "#0284C7") {
-            MirrorForegroundService.configuredForce16x9 = !MirrorForegroundService.configuredForce16x9
+            val next = (MirrorForegroundService.configuredDisplayMode + 1) % 3
+            MirrorForegroundService.configuredDisplayMode = next
             notifyLiveSettingsChanged()
             refreshStatus()
         }
@@ -232,6 +234,14 @@ class MainActivity : Activity() {
             }
         }
 
+        resetDisplayBtn = makeButton("Reset Display to Native (1080x2340 • 450 DPI)", "#475569") {
+            startService(
+                Intent(this, MirrorForegroundService::class.java)
+                    .setAction(MirrorForegroundService.ACTION_RESET_NATIVE)
+            )
+            uiHandler.postDelayed({ refreshStatus() }, 300L)
+        }
+
         root.addView(title)
         root.addView(subtitle)
         root.addView(makeSectionLabel("HARDWARE GATE (STRICT EXYNOS XCLIPSE)"))
@@ -240,13 +250,14 @@ class MainActivity : Activity() {
         root.addView(shizukuStatusText)
         root.addView(shizukuBtn)
         root.addView(overlayBtn)
-        root.addView(makeSectionLabel("STREAM TELEMETRY & CONTROLS"))
+        root.addView(makeSectionLabel("DESKTOP MODE & STREAM CONTROLS"))
         root.addView(streamStatusText)
         root.addView(aspectBtn)
         root.addView(bitrateBtn)
         root.addView(rcModeBtn)
         root.addView(benchBtn)
         root.addView(startStopBtn)
+        root.addView(resetDisplayBtn)
 
         scroll.addView(root)
         setContentView(scroll)
@@ -302,10 +313,13 @@ class MainActivity : Activity() {
         val usbMgr = getSystemService(Context.USB_SERVICE) as UsbManager
         val accCount = usbMgr.accessoryList?.size ?: 0
 
-        val modeStr = if (MirrorForegroundService.configuredForce16x9) {
-            "16:9 SmartView (1920x1080 Landscape)"
-        } else {
-            "Native Orientation (1080x2340)"
+        val modeStr = when (MirrorForegroundService.configuredDisplayMode) {
+            PrivilegedDisplayService.DISPLAY_MODE_16X9 ->
+                "16:9 SmartView (1920x1080)"
+            PrivilegedDisplayService.DISPLAY_MODE_CUSTOM_DESKTOP ->
+                "Custom Desktop (1920x1080 • 260 DPI One UI)"
+            else ->
+                "Native Orientation (1080x2340)"
         }
         val rcStr = if (MirrorForegroundService.configuredUseVbr) "VBR + QP Clamp" else "CBR"
 
@@ -321,7 +335,7 @@ class MainActivity : Activity() {
                 append("Codec: ${st.codecName} (HW MFC) | Frames: ${st.framesSent}\n")
             } else {
                 append("USB AOA Accessories Detected: $accCount\n")
-                append("Plug USB-C cable into Linux receiver to auto-start.\n")
+                append("Plug USB-C cable into PC receiver to auto-start.\n")
             }
             append("Latency HUD: ${if (st.benchmarkVisible) "VISIBLE" else "Hidden"}")
         }

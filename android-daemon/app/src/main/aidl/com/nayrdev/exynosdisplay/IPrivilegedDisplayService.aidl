@@ -41,13 +41,16 @@ interface IPrivilegedDisplayService {
     void injectKeyEvent(int action, int repeat, int androidKeyCode, int metaState) = 5;
 
     /**
-     * Toggles SmartView-style 16:9 (1920x1080 landscape) vs native display geometry.
+     * Switches display mode:
+     *   0 = Native orientation & DPI
+     *   1 = 16:9 SmartView (1920x1080 landscape, native DPI)
+     *   2 = Custom Desktop (1920x1080 landscape, 260 DPI One UI Tablet UI + freeform)
      * Returns 0 on success.
      */
-    int setAspectMode(boolean force16x9) = 6;
+    int setDisplayMode(int mode) = 6;
 
     /**
-     * Always restores native display size and unlocks rotation.
+     * Always restores native display size, density, rotation, and freeform flags.
      */
     void restoreNativeDisplay() = 7;
 

@@ -90,8 +90,9 @@ Decisões técnicas e otimizações aplicadas ao longo do desenvolvimento (testa
 4. **Eliminando artefatos de compressão (VBR 120 Mbps + Teto de QP):**
    - `CBR` rígido a 120 FPS somado a `intra-refresh` gerava blocos/faixas em rolagem rápida e movimento intenso.
    - Mudamos o padrão para **VBR até 120 Mbps** em **HEVC Main / High Tier Level 5.1**, removemos o intra-refresh contínuo e aplicamos teto de quantização **`KEY_VIDEO_QP_I_MAX=20` / `KEY_VIDEO_QP_P_MAX=22`** (validado ao vivo no Exynos 1480 MFC), reduzindo também o aquecimento e o tráfego em telas estáticas.
-5. **Modo 16:9 estilo Samsung Smart View (`1920x1080`):**
-   - Adicionamos um botão no app Android para alternar ao vivo entre **Orientação Nativa (`1080x2340`)** e **16:9 SmartView (`1920x1080` paisagem)** via `IWindowManager.setForcedDisplaySize(0, 1080, 1920)` + trava de rotação em paisagem, removendo barras pretas em monitores/TVs 16:9 e restaurando automaticamente o padrão na desconexão.
+5. **Modo 16:9 SmartView e Modo Desktop Custom (One UI nativo, sem DeX):**
+   - **16:9 SmartView (`1920x1080`):** aplica `IWindowManager.setForcedDisplaySize(0, 1080, 1920)` + trava paisagem mantendo o DPI nativo.
+   - **Modo Desktop Custom (`1920x1080 • 260 DPI One UI`):** além de travar em `1920x1080` horizontal, reduz o DPI para `260` (`sw665dp`, encolhendo ícones e ativando layouts de tablet nos apps), libera a rotação horizontal nativa do One UI Home (`sehome_portrait_mode_only=0`) e ativa janelas livres/flutuantes (`enable_freeform_support=1` + `multi_window_menu_in_full_screen=1`), restaurando tudo automaticamente ao desconectar.
 6. **Receptores em C11 Puro (Máxima Velocidade):**
    - **Linux:** C11 + `libusb` assíncrono + FFmpeg VA-API + Zero-Copy EGL DMA-BUF + wakeup instantâneo por `SDL_PushEvent()` (sem loop de sleep), empacotado como **AppImage** portátil.
    - **Windows 7 SP1 – Windows 11:** C11 puro cross-compilado com LLVM-MinGW (`-O3 -flto`, `_WIN32_WINNT=0x0601`) linkando **estaticamente** `libusb-1.0` e um FFmpeg mínimo apenas de HEVC (`D3D11VA` + `DXVA2` + `nasm` AVX2/SSE4), gerando um **único `.exe` de 2.2 MB sem nenhuma DLL externa**.
@@ -170,7 +171,10 @@ Exynos-USB-Video/
      - Toque em **1. Grant Shizuku Permission (uid=2000)** → **Permitir sempre**.
      - *(Opcional)* Toque em **2. Grant Overlay Permission** caso queira usar o HUD de teste de latência (240 fps).
    - Escolha suas preferências no app (podem ser trocadas ao vivo durante o uso):
-     - **Display Mode:** `Native Orientation` (resolução nativa do celular) ou **`16:9 SmartView (1920x1080 Landscape)`** (preenche monitores/TVs 16:9 sem tarjas pretas).
+     - **Display Mode:**
+       - `Native Orientation` (resolução nativa `1080x2340` do celular)
+       - `16:9 SmartView (1920x1080)` (tela cheia 16:9 sem tarjas pretas, DPI nativo)
+       - **`Custom Desktop (1920x1080 • 260 DPI One UI)`** (força a própria shell do One UI na horizontal, diminui ícones, ativa layout de tablet/desktop nos apps e libera janelas flutuantes — tudo restaurado automaticamente ao desconectar)
      - **HEVC Bitrate:** `100 Mbps` ou `120 Mbps` (recomendado).
      - **Rate Control:** `VBR + QP Clamp` (padrão — imagem mais nítida e menor aquecimento).
 
