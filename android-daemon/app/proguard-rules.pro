@@ -1,0 +1,3 @@
+-keep class com.nayrdev.exynosdisplay.PrivilegedDisplayService { *; }
+-keep class com.nayrdev.exynosdisplay.IPrivilegedDisplayService** { *; }
+-keep class com.nayrdev.exynosdisplay.DisplayMetricsInfo { *; }

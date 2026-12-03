@@ -1,0 +1,14 @@
+# Exynos Xclipse USB 2.0 Ultra-Low Latency Display (AOA 2.0)
+# Install:
+#   sudo cp 99-exynos-custom-dex.rules /etc/udev/rules.d/
+#   sudo udevadm control --reload-rules && sudo udevadm trigger
+
+# 1. Samsung smartphones (VID 04e8) — allow non-root AOA 2.0 handshake on desktop
+SUBSYSTEM=="usb", ATTR{idVendor}=="04e8", MODE="0666", GROUP="plugdev", TAG+="uaccess"
+
+# 2. Android Open Accessory 2.0 mode (VID 18d1, PID 2d00 = AOA, 2d01 = AOA+ADB)
+SUBSYSTEM=="usb", ATTR{idVendor}=="18d1", ATTR{idProduct}=="2d00", MODE="0666", GROUP="plugdev", TAG+="uaccess"
+SUBSYSTEM=="usb", ATTR{idVendor}=="18d1", ATTR{idProduct}=="2d01", MODE="0666", GROUP="plugdev", TAG+="uaccess"
+
+# 3. Optional Radxa ZERO 3W headless auto-start (uncomment on dedicated dongle):
+# ACTION=="add", SUBSYSTEM=="usb", ATTR{idVendor}=="04e8", TAG+="systemd", ENV{SYSTEMD_WANTS}="exynos-xclipse-receiver.service"

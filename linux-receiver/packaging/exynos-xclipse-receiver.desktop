@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Exynos Xclipse Display Receiver
+GenericName=USB 2.0 Low-Latency Display Mirror
+Comment=Ultra-low-latency USB AOA 2.0 HEVC mirror receiver for Samsung Exynos Xclipse devices
+Exec=exynos-xclipse-receiver
+Icon=exynos-xclipse-receiver
+Terminal=false
+Categories=AudioVideo;Video;
+StartupNotify=false

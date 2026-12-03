@@ -1,0 +1,20 @@
+# Build outputs
+linux-receiver/build/
+linux-receiver/AppDir/
+linux-receiver/.tools/
+windows-receiver/build/
+windows-receiver/.deps/
+windows-receiver/res/app.ico
+android-daemon/.gradle/
+android-daemon/build/
+android-daemon/app/build/
+android-daemon/local.properties
+.android-sdk/
+dist/
+release-bundle/
+
+# IDE & OS
+.idea/
+*.iml
+.DS_Store
+*.swp

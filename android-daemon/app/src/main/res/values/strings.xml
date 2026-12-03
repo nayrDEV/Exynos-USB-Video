@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Exynos Xclipse Display</string>
+    <string name="notif_channel_name">USB Display Mirror</string>
+    <string name="notif_channel_desc">Active ultra-low-latency USB 2.0 HEVC mirror stream</string>
+</resources>
