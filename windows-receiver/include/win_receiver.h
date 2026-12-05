@@ -21,8 +21,9 @@
 extern "C" {
 #endif
 
-#define WM_EXD_FRAME_READY  (WM_APP + 1)
-#define WM_EXD_UPDATE_TITLE (WM_APP + 2)
+#define WM_EXD_FRAME_READY   (WM_APP + 1)
+#define WM_EXD_UPDATE_TITLE  (WM_APP + 2)
+#define WM_EXD_UPDATE_STATUS (WM_APP + 3)
 
 uint64_t exd_now_ns(void);
 
@@ -34,9 +35,26 @@ typedef struct {
     bool        force_d3d9;
     bool        touch_mouse;
     bool        benchmark_on_start;
+    bool        no_driver_popup;
     bool        verbose;
     const char *aoa_description;
 } exd_win_config_t;
+
+typedef enum {
+    WIN_USB_DIAG_NONE = 0,               /* No Samsung or Android AOA device plugged in */
+    WIN_USB_DIAG_SAMSUNG_BAD_DRIVER = 1, /* Samsung 04E8:XXXX lacks WinUSB/libusbK driver */
+    WIN_USB_DIAG_AOA_BAD_DRIVER = 2,     /* Android AOA 18D1:2D00/2D01 lacks WinUSB/libusbK driver */
+    WIN_USB_DIAG_READY = 3,              /* WinUSB/libusbK bound cleanly */
+} exd_win_usb_diag_state_t;
+
+typedef struct {
+    exd_win_usb_diag_state_t state;
+    uint16_t vid;
+    uint16_t pid;
+    wchar_t  device_name[128];
+    wchar_t  driver_name[64];
+    wchar_t  hw_id[160];
+} exd_win_usb_diag_t;
 
 typedef struct {
     libusb_context       *usb_ctx;
@@ -75,7 +93,8 @@ typedef struct {
     char     backend_name[48];
 } exd_stats_t;
 
-/* AOA 2.0 handshake + Kernel HID Gamepad */
+/* AOA 2.0 handshake + Kernel HID Gamepad + SetupAPI WinUSB Driver Diagnostics */
+void win_usb_diagnose_driver(exd_win_usb_diag_t *out_diag);
 int  aoa_open_or_switch(libusb_context *ctx,
                         const char *description,
                         bool verbose,
@@ -125,8 +144,21 @@ int                win_decoder_submit_packet(exd_win_decoder_t *dec,
                                              uint64_t host_rx_ns,
                                              uint16_t flags);
 int                win_decoder_present_latest(exd_win_decoder_t *dec);
+void               win_decoder_reset_session(exd_win_decoder_t *dec);
+bool               win_decoder_has_frame(exd_win_decoder_t *dec);
 void               win_decoder_get_viewport(exd_win_decoder_t *dec, exd_viewport_t *vp);
 void               win_decoder_get_stats(exd_win_decoder_t *dec, exd_stats_t *stats);
+void               win_decoder_set_audio_label(exd_win_decoder_t *dec, const char *label);
+
+/* Studio Lossless LPCM Audio Output (WinMM waveOut — Win7 SP1+ / Win11) */
+typedef struct exd_win_audio exd_win_audio_t;
+
+exd_win_audio_t *win_audio_create(bool verbose);
+void             win_audio_destroy(exd_win_audio_t *aud);
+int              win_audio_configure(exd_win_audio_t *aud, const exd_audio_config_t *acfg);
+void             win_audio_push_pcm(exd_win_audio_t *aud, const uint8_t *pcm, size_t len);
+void             win_audio_reset(exd_win_audio_t *aud);
+void             win_audio_get_label(exd_win_audio_t *aud, char *out_buf, size_t cap);
 
 /* Win32 Mouse/Keyboard + XInput -> AOA HID */
 typedef struct exd_win_input exd_win_input_t;

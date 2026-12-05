@@ -11,6 +11,7 @@ object Protocol {
     const val VERSION: Byte = 1
     const val HEADER_SIZE: Int = 24
     const val VIDEO_CONFIG_SIZE: Int = 16
+    const val AUDIO_CONFIG_SIZE: Int = 12
     const val HID_MOUSE_SIZE: Int = 20
     const val HID_KEY_SIZE: Int = 12
     const val MAX_PAYLOAD_SIZE: Int = 4 * 1024 * 1024
@@ -18,8 +19,19 @@ object Protocol {
     // Phone -> Host (USB Bulk IN)
     const val PKT_VIDEO_CONFIG: Byte = 0x01
     const val PKT_VIDEO_FRAME: Byte = 0x02
-    const val PKT_AUDIO_FRAME: Byte = 0x03 // Reserved for future audio
+    const val PKT_AUDIO_FRAME: Byte = 0x03
     const val PKT_HEARTBEAT_ACK: Byte = 0x04
+    const val PKT_AUDIO_CONFIG: Byte = 0x05
+
+    // Audio sample formats (uncompressed lossless LPCM)
+    const val AUDIO_FMT_S16LE: Byte = 1
+    const val AUDIO_FMT_F32LE: Byte = 2
+
+    // User-selectable Audio Output Routes inside app
+    const val AUDIO_ROUTE_AUTO: Int = -1
+    const val AUDIO_ROUTE_USB_PC: Int = 0
+    const val AUDIO_ROUTE_PHONE: Int = 1
+    const val AUDIO_ROUTE_BLUETOOTH: Int = 2
 
     // Host -> Phone (USB Bulk OUT)
     const val PKT_HID_MOUSE: Byte = 0x10
@@ -96,6 +108,23 @@ object Protocol {
         if (csd != null && csdLen > 0) {
             System.arraycopy(csd, 0, out, VIDEO_CONFIG_SIZE, csdLen)
         }
+        return out
+    }
+
+    fun buildAudioConfigPayload(
+        sampleRate: Int,
+        channels: Int,
+        format: Byte,
+        frameSamples: Int,
+        bitrateBps: Int
+    ): ByteArray {
+        val out = ByteArray(AUDIO_CONFIG_SIZE)
+        val bb = ByteBuffer.wrap(out).order(ByteOrder.LITTLE_ENDIAN)
+        bb.putInt(sampleRate)
+        bb.put(channels.toByte())
+        bb.put(format)
+        bb.putShort(frameSamples.toShort())
+        bb.putInt(bitrateBps)
         return out
     }
 

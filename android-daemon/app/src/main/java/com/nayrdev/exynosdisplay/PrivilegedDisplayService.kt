@@ -1,11 +1,22 @@
 package com.nayrdev.exynosdisplay
 
+import android.annotation.SuppressLint
+import android.content.AttributionSource
 import android.content.Context
+import android.content.ContextWrapper
 import android.graphics.Rect
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
+import android.media.AudioAttributes
+import android.media.AudioDeviceInfo
+import android.media.AudioFormat
+import android.media.AudioManager
+import android.media.AudioRecord
+import android.media.MediaRecorder
 import android.os.Build
 import android.os.IBinder
+import android.os.ParcelFileDescriptor
+import android.os.Process
 import android.os.SystemClock
 import android.util.Log
 import android.view.Display
@@ -16,7 +27,12 @@ import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.Surface
 import org.lsposed.hiddenapibypass.HiddenApiBypass
+import java.io.FileOutputStream
+import java.io.IOException
 import java.lang.reflect.Method
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.roundToInt
 import kotlin.system.exitProcess
 
@@ -24,21 +40,19 @@ import kotlin.system.exitProcess
  * Shizuku UserService running under UID 2000 (shell) privileges.
  *
  * Responsibilities:
- *   1. Read native Display 0 dimensions/rotation/Hz WITHOUT changing phone resolution.
- *   2. Mirror Display 0 directly onto the MediaCodec input Surface (zero-copy, zero prompt)
- *      using Android 14/15/16 DisplayManager.createVirtualDisplay(name, w, h, displayIdToMirror, surface)
- *      with SurfaceControl fallback.
- *   3. Inject mouse/touch/keyboard HID events into Display 0 via InputManagerGlobal/InputManager.
+ *   1. Native Display 0 geometry & zero-copy mirroring onto MediaCodec Surface.
+ *   2. Optional SmartView-style 16:9 (1920x1080 landscape) mode with automatic restore.
+ *   3. Keep screen awake while mirroring (stay_on_while_plugged_in) with automatic restore.
+ *   4. Studio lossless LPCM system audio capture via REMOTE_SUBMIX (48 kHz 32-bit Float / 16-bit Stereo).
+ *   5. Low-latency mouse/touch/keyboard injection via InputManagerGlobal.
  */
 class PrivilegedDisplayService : IPrivilegedDisplayService.Stub {
     companion object {
         private const val TAG = "PrivDisplaySvc"
         private const val INJECT_INPUT_EVENT_MODE_ASYNC = 0
-
-        const val DISPLAY_MODE_NATIVE = 0
-        const val DISPLAY_MODE_16X9 = 1
-        const val DISPLAY_MODE_CUSTOM_DESKTOP = 2
-        const val DESKTOP_TABLET_DPI = 260 // 1080x1920 @ 260dpi -> 665x1181dp (sw600dp+ Tablet UI)
+        private const val AUDIO_SAMPLE_RATE = 48000
+        private const val AUDIO_CHANNELS = 2
+        private const val AUDIO_CHUNK_FRAMES = 240 // 5.0 ms @ 48 kHz
     }
 
     private val appContext: Context?
@@ -53,13 +67,20 @@ class PrivilegedDisplayService : IPrivilegedDisplayService.Stub {
     private var mouseDownTimeMs: Long = 0L
 
     @Volatile
-    private var activeDisplayMode: Int = DISPLAY_MODE_NATIVE
-    private var savedFreeformSetting: String? = null
-    private var savedResizableSetting: String? = null
-    private var savedNonResizableSetting: String? = null
-    private var savedAccelRotation: String? = null
-    private var savedSeHomePortraitOnly: String? = null
-    private var savedMultiWindowMenu: String? = null
+    private var isForced16x9: Boolean = false
+    @Volatile
+    private var isKeepAwakeActive: Boolean = false
+    @Volatile
+    private var hasForcedAudioRoute: Boolean = false
+    private var savedStayOnSetting: String? = null
+    private var cachedShellContext: Context? = null
+    private var cachedMediaStrategy: Any? = null
+
+    // Audio capture state (REMOTE_SUBMIX -> Pipe -> MirrorForegroundService -> USB Bulk)
+    private val audioRunning = AtomicBoolean(false)
+    private var audioRecord: AudioRecord? = null
+    private var audioPipePfd: ParcelFileDescriptor? = null
+    private var audioThread: Thread? = null
 
     constructor() {
         appContext = null
@@ -81,15 +102,15 @@ class PrivilegedDisplayService : IPrivilegedDisplayService.Stub {
         }
         resolveInputManager()
         Runtime.getRuntime().addShutdownHook(Thread {
-            if (activeDisplayMode != DISPLAY_MODE_NATIVE) {
-                restoreNativeDisplay()
-            }
+            stopAudioCapture()
+            if (hasForcedAudioRoute) restoreDefaultAudioRouteLocked()
+            if (isForced16x9) restoreNativeDisplay()
+            if (isKeepAwakeActive) setKeepScreenAwake(false)
         })
     }
 
     private fun resolveInputManager() {
         try {
-            // Android 14/15/16 (One UI 6.1 / 7 / 8): InputManagerGlobal.getInstance()
             val imClass = try {
                 Class.forName("android.hardware.input.InputManagerGlobal")
             } catch (_: ClassNotFoundException) {
@@ -114,7 +135,6 @@ class PrivilegedDisplayService : IPrivilegedDisplayService.Stub {
     }
 
     override fun getNativeDisplayInfo(): DisplayMetricsInfo {
-        // Primary: DisplayManagerGlobal.getInstance().getDisplayInfo(Display.DEFAULT_DISPLAY)
         try {
             val dmgClass = Class.forName("android.hardware.display.DisplayManagerGlobal")
             val dmg = dmgClass.getMethod("getInstance").invoke(null)
@@ -130,18 +150,12 @@ class PrivilegedDisplayService : IPrivilegedDisplayService.Stub {
 
                 var refreshHz = 60
                 try {
-                    val getMode = cls.getMethod("getMode")
-                    val mode = getMode.invoke(displayInfo)
+                    val mode = cls.getMethod("getMode").invoke(displayInfo)
                     if (mode != null) {
                         val rate = mode.javaClass.getMethod("getRefreshRate").invoke(mode) as Float
                         refreshHz = rate.roundToInt().coerceIn(30, 240)
                     }
                 } catch (_: Throwable) {
-                    try {
-                        val rate = cls.getMethod("getRefreshRate").invoke(displayInfo) as Float
-                        refreshHz = rate.roundToInt().coerceIn(30, 240)
-                    } catch (_: Throwable) {
-                    }
                 }
 
                 if (w > 0 && h > 0) {
@@ -152,7 +166,6 @@ class PrivilegedDisplayService : IPrivilegedDisplayService.Stub {
             Log.w(TAG, "DisplayManagerGlobal.getDisplayInfo failed, trying Context fallback", t)
         }
 
-        // Secondary fallback via Context DisplayManager
         try {
             val dm = appContext?.getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
             val disp = dm?.getDisplay(Display.DEFAULT_DISPLAY)
@@ -162,19 +175,11 @@ class PrivilegedDisplayService : IPrivilegedDisplayService.Stub {
                 val swapped = (rot == Surface.ROTATION_90 || rot == Surface.ROTATION_270)
                 val w = if (swapped) mode.physicalHeight else mode.physicalWidth
                 val h = if (swapped) mode.physicalWidth else mode.physicalHeight
-                return DisplayMetricsInfo(
-                    width = w,
-                    height = h,
-                    refreshRate = mode.refreshRate.roundToInt().coerceIn(30, 240),
-                    rotation = rot,
-                    densityDpi = 420
-                )
+                return DisplayMetricsInfo(w, h, mode.refreshRate.roundToInt().coerceIn(30, 240), rot, 450)
             }
-        } catch (t: Throwable) {
-            Log.e(TAG, "Context DisplayManager fallback failed", t)
+        } catch (_: Throwable) {
         }
 
-        // Safe Galaxy A55 default fallback (1080x2340 @ 120Hz)
         return DisplayMetricsInfo(1080, 2340, 120, Surface.ROTATION_0, 450)
     }
 
@@ -182,10 +187,6 @@ class PrivilegedDisplayService : IPrivilegedDisplayService.Stub {
         synchronized(lock) {
             stopMirroringLocked()
 
-            // Strategy 1 (Android 14 / 15 / 16 — One UI 6.1 / 7 / 8):
-            // Static hidden API DisplayManager.createVirtualDisplay(String, int, int, int, Surface)
-            // Mirrors Display.DEFAULT_DISPLAY directly as shell (uid=2000) without MediaProjection
-            // and without touching phone resolution or desktop-mode flags.
             try {
                 val createMethod = DisplayManager::class.java.getMethod(
                     "createVirtualDisplay",
@@ -213,15 +214,13 @@ class PrivilegedDisplayService : IPrivilegedDisplayService.Stub {
                 Log.w(TAG, "DisplayManager.createVirtualDisplay mirror failed, trying SurfaceControl fallback", t)
             }
 
-            // Strategy 2 (Fallback for Android 14 / custom vendor builds): SurfaceControl API
             return try {
                 val scClass = Class.forName("android.view.SurfaceControl")
-                val createDisplay = scClass.getMethod(
+                val token = scClass.getMethod(
                     "createDisplay",
                     String::class.java,
                     Boolean::class.javaPrimitiveType
-                )
-                val token = createDisplay.invoke(null, "exynos-xclipse-mirror", false) as IBinder
+                ).invoke(null, "exynos-xclipse-mirror", false) as IBinder
 
                 val openTx = scClass.getMethod("openTransaction")
                 val closeTx = scClass.getMethod("closeTransaction")
@@ -267,20 +266,15 @@ class PrivilegedDisplayService : IPrivilegedDisplayService.Stub {
 
     private fun stopMirroringLocked() {
         activeVirtualDisplay?.let { vd ->
-            try {
-                vd.release()
-            } catch (t: Throwable) {
-                Log.w(TAG, "VirtualDisplay.release warning: ${t.message}")
-            }
+            try { vd.release() } catch (_: Throwable) {}
             activeVirtualDisplay = null
         }
-
         activeSurfaceControlToken?.let { token ->
             try {
-                val scClass = Class.forName("android.view.SurfaceControl")
-                scClass.getMethod("destroyDisplay", IBinder::class.java).invoke(null, token)
-            } catch (t: Throwable) {
-                Log.w(TAG, "SurfaceControl.destroyDisplay warning: ${t.message}")
+                Class.forName("android.view.SurfaceControl")
+                    .getMethod("destroyDisplay", IBinder::class.java)
+                    .invoke(null, token)
+            } catch (_: Throwable) {
             }
             activeSurfaceControlToken = null
         }
@@ -350,20 +344,8 @@ class PrivilegedDisplayService : IPrivilegedDisplayService.Stub {
         ) now else mouseDownTimeMs
 
         val ev = MotionEvent.obtain(
-            downTime,
-            now,
-            motionAction,
-            1,
-            props,
-            coords,
-            0,
-            if (asTouch) 0 else buttonState,
-            1.0f,
-            1.0f,
-            0,
-            0,
-            source,
-            0
+            downTime, now, motionAction, 1, props, coords, 0,
+            if (asTouch) 0 else buttonState, 1.0f, 1.0f, 0, 0, source, 0
         )
 
         try {
@@ -383,16 +365,8 @@ class PrivilegedDisplayService : IPrivilegedDisplayService.Stub {
         val now = SystemClock.uptimeMillis()
         val keyAction = if (action == Protocol.KEY_DOWN) KeyEvent.ACTION_DOWN else KeyEvent.ACTION_UP
         val ev = KeyEvent(
-            now,
-            now,
-            keyAction,
-            androidKeyCode,
-            repeat,
-            metaState,
-            KeyCharacterMap.VIRTUAL_KEYBOARD,
-            0,
-            0,
-            InputDevice.SOURCE_KEYBOARD
+            now, now, keyAction, androidKeyCode, repeat, metaState,
+            KeyCharacterMap.VIRTUAL_KEYBOARD, 0, 0, InputDevice.SOURCE_KEYBOARD
         )
 
         try {
@@ -413,30 +387,20 @@ class PrivilegedDisplayService : IPrivilegedDisplayService.Stub {
         return st
     }
 
-    override fun setDisplayMode(mode: Int): Int {
+    // =========================================================================
+    // Aspect Mode: Native Orientation <-> 16:9 SmartView (1920x1080 Landscape)
+    // =========================================================================
+    override fun setAspectMode(force16x9: Boolean): Int {
         synchronized(lock) {
-            if (mode == DISPLAY_MODE_NATIVE) {
-                restoreNativeDisplayLocked(force = true)
+            if (!force16x9) {
+                restoreNativeDisplayLocked()
                 return 0
             }
 
-            val isDesktop = (mode == DISPLAY_MODE_CUSTOM_DESKTOP)
-
-            // 1. Save original desktop/rotation settings once before modifying
-            if (activeDisplayMode != DISPLAY_MODE_CUSTOM_DESKTOP && isDesktop) {
-                savedFreeformSetting = readSetting("global", "enable_freeform_support")
-                savedResizableSetting = readSetting("global", "force_resizable_activities")
-                savedNonResizableSetting = readSetting("global", "enable_non_resizable_multi_window")
-                savedAccelRotation = readSetting("system", "accelerometer_rotation")
-                savedSeHomePortraitOnly = readSetting("global", "sehome_portrait_mode_only")
-                savedMultiWindowMenu = readSetting("global", "multi_window_menu_in_full_screen")
-            }
-
-            // 2. Apply 16:9 1080x1920 size + lock landscape (ROTATION_90 => 1920x1080)
             var sizeOk = false
             try {
-                val wmgClass = Class.forName("android.view.WindowManagerGlobal")
-                val iwm = wmgClass.getMethod("getWindowManagerService").invoke(null)
+                val iwm = Class.forName("android.view.WindowManagerGlobal")
+                    .getMethod("getWindowManagerService").invoke(null)
                 if (iwm != null) {
                     iwm.javaClass.getMethod(
                         "setForcedDisplaySize",
@@ -445,50 +409,21 @@ class PrivilegedDisplayService : IPrivilegedDisplayService.Stub {
                         Int::class.javaPrimitiveType
                     ).invoke(iwm, Display.DEFAULT_DISPLAY, 1080, 1920)
                     sizeOk = true
-
-                    if (isDesktop) {
-                        applyForcedDensity(iwm, DESKTOP_TABLET_DPI)
-                    } else {
-                        clearForcedDensity(iwm)
-                    }
-
                     freezeLandscapeRotation(iwm)
                 }
             } catch (t: Throwable) {
-                Log.w(TAG, "IWindowManager display mode reflection fallback -> wm shell: ${t.message}")
+                Log.w(TAG, "IWindowManager 16:9 fallback -> wm shell: ${t.message}")
             }
 
             if (!sizeOk) {
                 val r1 = runShellCmd("wm", "size", "1080x1920")
-                if (isDesktop) {
-                    runShellCmd("wm", "density", DESKTOP_TABLET_DPI.toString())
-                } else {
-                    runShellCmd("wm", "density", "reset")
-                }
                 runShellCmd("wm", "user-rotation", "lock", "1")
                 sizeOk = (r1 == 0)
             }
 
-            // 3. In Custom Desktop mode, unlock One UI landscape shell + freeform floating windows
-            if (isDesktop) {
-                runShellCmd("settings", "put", "global", "sehome_portrait_mode_only", "0")
-                runShellCmd("settings", "put", "global", "multi_window_menu_in_full_screen", "1")
-                runShellCmd("settings", "put", "global", "enable_freeform_support", "1")
-                runShellCmd("settings", "put", "global", "force_resizable_activities", "1")
-                runShellCmd("settings", "put", "global", "enable_non_resizable_multi_window", "1")
-                runShellCmd("settings", "put", "system", "accelerometer_rotation", "1")
-                runShellCmd("settings", "put", "system", "user_rotation", "1")
-            } else if (activeDisplayMode == DISPLAY_MODE_CUSTOM_DESKTOP) {
-                restoreDesktopSettingsOnly()
-            }
-
             if (sizeOk) {
-                activeDisplayMode = mode
-                Log.i(
-                    TAG,
-                    if (isDesktop) "Custom Desktop Mode ENABLED (1920x1080 @ ${DESKTOP_TABLET_DPI}dpi One UI Tablet)"
-                    else "SmartView 16:9 Mode ENABLED (1920x1080 @ native DPI)"
-                )
+                isForced16x9 = true
+                Log.i(TAG, "SmartView 16:9 mode ENABLED (1920x1080 landscape)")
                 return 0
             }
             return -1
@@ -497,76 +432,31 @@ class PrivilegedDisplayService : IPrivilegedDisplayService.Stub {
 
     override fun restoreNativeDisplay() {
         synchronized(lock) {
-            restoreNativeDisplayLocked(force = true)
+            restoreNativeDisplayLocked()
         }
     }
 
-    private fun restoreNativeDisplayLocked(force: Boolean) {
-        if (!force && activeDisplayMode == DISPLAY_MODE_NATIVE) return
+    private fun restoreNativeDisplayLocked() {
+        if (!isForced16x9) return
         var restored = false
         try {
-            val wmgClass = Class.forName("android.view.WindowManagerGlobal")
-            val iwm = wmgClass.getMethod("getWindowManagerService").invoke(null)
+            val iwm = Class.forName("android.view.WindowManagerGlobal")
+                .getMethod("getWindowManagerService").invoke(null)
             if (iwm != null) {
                 iwm.javaClass.getMethod("clearForcedDisplaySize", Int::class.javaPrimitiveType)
                     .invoke(iwm, Display.DEFAULT_DISPLAY)
-                clearForcedDensity(iwm)
                 thawLandscapeRotation(iwm)
                 restored = true
             }
         } catch (t: Throwable) {
             Log.w(TAG, "IWindowManager restore fallback -> wm shell: ${t.message}")
         }
-
         if (!restored) {
             runShellCmd("wm", "size", "reset")
-            runShellCmd("wm", "density", "reset")
             runShellCmd("wm", "user-rotation", "free")
         }
-
-        restoreDesktopSettingsOnly()
-        activeDisplayMode = DISPLAY_MODE_NATIVE
-        Log.i(TAG, "Restored native Galaxy display resolution, DPI, rotation, and windowing flags")
-    }
-
-    private fun restoreDesktopSettingsOnly() {
-        restoreSetting("global", "sehome_portrait_mode_only", savedSeHomePortraitOnly)
-        restoreSetting("global", "multi_window_menu_in_full_screen", savedMultiWindowMenu)
-        restoreSetting("global", "enable_freeform_support", savedFreeformSetting)
-        restoreSetting("global", "force_resizable_activities", savedResizableSetting)
-        restoreSetting("global", "enable_non_resizable_multi_window", savedNonResizableSetting)
-        restoreSetting("system", "accelerometer_rotation", savedAccelRotation)
-        savedSeHomePortraitOnly = null
-        savedMultiWindowMenu = null
-        savedFreeformSetting = null
-        savedResizableSetting = null
-        savedNonResizableSetting = null
-        savedAccelRotation = null
-    }
-
-    private fun applyForcedDensity(iwm: Any, dpi: Int) {
-        try {
-            iwm.javaClass.getMethod(
-                "setForcedDisplayDensityForUser",
-                Int::class.javaPrimitiveType,
-                Int::class.javaPrimitiveType,
-                Int::class.javaPrimitiveType
-            ).invoke(iwm, Display.DEFAULT_DISPLAY, dpi, 0)
-        } catch (_: Throwable) {
-            runShellCmd("wm", "density", dpi.toString())
-        }
-    }
-
-    private fun clearForcedDensity(iwm: Any) {
-        try {
-            iwm.javaClass.getMethod(
-                "clearForcedDisplayDensityForUser",
-                Int::class.javaPrimitiveType,
-                Int::class.javaPrimitiveType
-            ).invoke(iwm, Display.DEFAULT_DISPLAY, 0)
-        } catch (_: Throwable) {
-            runShellCmd("wm", "density", "reset")
-        }
+        isForced16x9 = false
+        Log.i(TAG, "Restored native Galaxy display resolution & auto-rotation")
     }
 
     private fun freezeLandscapeRotation(iwm: Any) {
@@ -576,7 +466,7 @@ class PrivilegedDisplayService : IPrivilegedDisplayService.Stub {
                 Int::class.javaPrimitiveType,
                 Int::class.javaPrimitiveType,
                 String::class.java
-            ).invoke(iwm, Display.DEFAULT_DISPLAY, Surface.ROTATION_90, "exynos-desktop")
+            ).invoke(iwm, Display.DEFAULT_DISPLAY, Surface.ROTATION_90, "exynos-16x9")
         } catch (_: Throwable) {
             try {
                 iwm.javaClass.getMethod("freezeRotation", Int::class.javaPrimitiveType)
@@ -601,6 +491,438 @@ class PrivilegedDisplayService : IPrivilegedDisplayService.Stub {
                 runShellCmd("wm", "user-rotation", "free")
             }
         }
+    }
+
+    // =========================================================================
+    // Keep Phone Screen Awake While Mirroring (Zero Dim / Zero Lock)
+    // =========================================================================
+    override fun setKeepScreenAwake(keepAwake: Boolean) {
+        synchronized(lock) {
+            if (keepAwake) {
+                if (!isKeepAwakeActive) {
+                    savedStayOnSetting = readSetting("global", "stay_on_while_plugged_in")
+                }
+                // 7 = BATTERY_PLUGGED_AC(1) | USB(2) | WIRELESS(4)
+                runShellCmd("settings", "put", "global", "stay_on_while_plugged_in", "7")
+                isKeepAwakeActive = true
+                Log.i(TAG, "Keep screen awake ENABLED (stay_on_while_plugged_in=7)")
+            } else {
+                if (!isKeepAwakeActive) return
+                restoreSetting("global", "stay_on_while_plugged_in", savedStayOnSetting)
+                savedStayOnSetting = null
+                isKeepAwakeActive = false
+                Log.i(TAG, "Keep screen awake RESTORED to original setting")
+            }
+        }
+    }
+
+    // =========================================================================
+    // Studio Lossless LPCM System Audio Capture (REMOTE_SUBMIX via uid=2000)
+    // =========================================================================
+    private class ShellAttributionContext(base: Context) : ContextWrapper(base) {
+        override fun getPackageName(): String = "com.android.shell"
+        override fun getOpPackageName(): String = "com.android.shell"
+
+        override fun getAttributionSource(): AttributionSource {
+            return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                AttributionSource.Builder(Process.SHELL_UID)
+                    .setPackageName("com.android.shell")
+                    .build()
+            } else {
+                super.getAttributionSource()
+            }
+        }
+    }
+
+    private fun resolveShellContext(): Context? {
+        cachedShellContext?.let { return it }
+        val base: Context? = appContext ?: try {
+            val atClass = Class.forName("android.app.ActivityThread")
+            val currentAt = atClass.getMethod("currentActivityThread").invoke(null)
+                ?: atClass.getMethod("systemMain").invoke(null)
+            atClass.getMethod("getSystemContext").invoke(currentAt) as? Context
+        } catch (t: Throwable) {
+            Log.w(TAG, "ActivityThread systemContext lookup warning: ${t.message}")
+            null
+        }
+
+        if (base == null) return null
+
+        val pkgCtx = try {
+            base.createPackageContext("com.android.shell", Context.CONTEXT_IGNORE_SECURITY)
+        } catch (_: Throwable) {
+            base
+        }
+        return ShellAttributionContext(pkgCtx).also { cachedShellContext = it }
+    }
+
+    private fun resolveAudioManager(): AudioManager? {
+        val ctx = appContext ?: resolveShellContext() ?: return null
+        return ctx.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+    }
+
+    private fun findConnectedBluetoothOutput(am: AudioManager): AudioDeviceInfo? {
+        val devs = am.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+        val btTypes = intArrayOf(
+            AudioDeviceInfo.TYPE_BLUETOOTH_A2DP,
+            AudioDeviceInfo.TYPE_BLE_HEADSET,
+            AudioDeviceInfo.TYPE_BLE_SPEAKER,
+            AudioDeviceInfo.TYPE_HEARING_AID
+        )
+        for (t in btTypes) {
+            val match = devs.firstOrNull { it.type == t }
+            if (match != null) return match
+        }
+        return null
+    }
+
+    private fun deviceTypeToCmdName(type: Int): String? = when (type) {
+        AudioDeviceInfo.TYPE_BUILTIN_SPEAKER -> "BUILTIN_SPEAKER"
+        AudioDeviceInfo.TYPE_BLUETOOTH_A2DP -> "BLUETOOTH_A2DP"
+        AudioDeviceInfo.TYPE_BLE_HEADSET -> "BLE_HEADSET"
+        AudioDeviceInfo.TYPE_BLE_SPEAKER -> "BLE_SPEAKER"
+        AudioDeviceInfo.TYPE_HEARING_AID -> "HEARING_AID"
+        AudioDeviceInfo.TYPE_REMOTE_SUBMIX -> "REMOTE_SUBMIX"
+        AudioDeviceInfo.TYPE_USB_HEADSET -> "USB_HEADSET"
+        AudioDeviceInfo.TYPE_USB_DEVICE -> "USB_DEVICE"
+        else -> null
+    }
+
+    private fun resolveMediaStrategy(): Any? {
+        cachedMediaStrategy?.let { return it }
+        return try {
+            val psClass = Class.forName("android.media.audiopolicy.AudioProductStrategy")
+            @Suppress("UNCHECKED_CAST")
+            val strategies = psClass.getMethod("getAudioProductStrategies").invoke(null) as? List<Any>
+                ?: return null
+            val mediaAttrs = AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_MEDIA)
+                .build()
+            val supportsMethod = psClass.getMethod("supportsAudioAttributes", AudioAttributes::class.java)
+            val chosen = strategies.firstOrNull { st ->
+                (supportsMethod.invoke(st, mediaAttrs) as? Boolean) == true
+            } ?: strategies.firstOrNull { st ->
+                psClass.getMethod("getName").invoke(st)?.toString()?.contains("MEDIA", ignoreCase = true) == true
+            }
+            chosen?.also { cachedMediaStrategy = it }
+        } catch (t: Throwable) {
+            Log.w(TAG, "AudioProductStrategy lookup warning: ${t.message}")
+            null
+        }
+    }
+
+    private fun applyPreferredMediaDevice(
+        am: AudioManager?,
+        device: AudioDeviceInfo?,
+        cmdType: String,
+        address: String?
+    ): Boolean {
+        val strategy = resolveMediaStrategy()
+        if (am != null && strategy != null) {
+            try {
+                if (device == null) {
+                    val rmMethod = AudioManager::class.java.getMethod(
+                        "removePreferredDeviceForStrategy",
+                        strategy.javaClass
+                    )
+                    val ok = rmMethod.invoke(am, strategy) as? Boolean ?: true
+                    Log.i(TAG, "Audio route restored to AUTO via AudioManager (ok=$ok)")
+                    return true
+                } else {
+                    val attrClass = Class.forName("android.media.AudioDeviceAttributes")
+                    val attr = try {
+                        attrClass.getConstructor(AudioDeviceInfo::class.java).newInstance(device)
+                    } catch (_: Throwable) {
+                        // role = 2 (ROLE_OUTPUT)
+                        attrClass.getConstructor(
+                            Int::class.javaPrimitiveType,
+                            Int::class.javaPrimitiveType,
+                            String::class.java
+                        ).newInstance(2, device.type, device.address ?: "")
+                    }
+                    val setMethod = AudioManager::class.java.getMethod(
+                        "setPreferredDeviceForStrategy",
+                        strategy.javaClass,
+                        attrClass
+                    )
+                    val ok = setMethod.invoke(am, strategy, attr) as? Boolean ?: false
+                    if (ok) {
+                        Log.i(TAG, "Audio route -> $cmdType (${device.productName}) via AudioManager")
+                        return true
+                    }
+                }
+            } catch (t: Throwable) {
+                Log.w(TAG, "AudioManager routing reflection fallback ($cmdType): ${t.message}")
+            }
+        }
+
+        // Fallback to native `cmd audio set-preferred-output-device` (uid=2000 shell)
+        val rc = if (!address.isNullOrEmpty() && device != null && cmdType != "BUILTIN_SPEAKER" && cmdType != "AUTO") {
+            runShellCmd("cmd", "audio", "set-preferred-output-device", cmdType, address)
+        } else {
+            runShellCmd("cmd", "audio", "set-preferred-output-device", cmdType)
+        }
+        Log.i(TAG, "Audio route -> $cmdType via cmd audio (rc=$rc)")
+        return (rc == 0 || cmdType == "AUTO")
+    }
+
+    private fun restoreDefaultAudioRouteLocked() {
+        if (!hasForcedAudioRoute) return
+        val am = resolveAudioManager()
+        applyPreferredMediaDevice(am, null, "AUTO", null)
+        hasForcedAudioRoute = false
+    }
+
+    override fun getConnectedBluetoothAudioName(): String? {
+        val am = resolveAudioManager() ?: return null
+        val bt = findConnectedBluetoothOutput(am) ?: return null
+        val name = bt.productName?.toString()?.trim()
+        return if (!name.isNullOrEmpty()) name else "Bluetooth Audio"
+    }
+
+    override fun setAudioOutputRoute(routeMode: Int): Int {
+        synchronized(lock) {
+            val am = resolveAudioManager()
+            return when (routeMode) {
+                Protocol.AUDIO_ROUTE_AUTO -> {
+                    restoreDefaultAudioRouteLocked()
+                    0
+                }
+
+                Protocol.AUDIO_ROUTE_USB_PC -> {
+                    // Wait briefly for REMOTE_SUBMIX output port if capture just started
+                    var submixDev: AudioDeviceInfo? = null
+                    if (am != null) {
+                        for (i in 0..6) {
+                            submixDev = am.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+                                .firstOrNull { it.type == AudioDeviceInfo.TYPE_REMOTE_SUBMIX }
+                            if (submixDev != null) break
+                            try { Thread.sleep(25) } catch (_: InterruptedException) { break }
+                        }
+                    }
+                    val bt = if (am != null) findConnectedBluetoothOutput(am) else null
+                    if (submixDev != null && bt != null) {
+                        // Force media to REMOTE_SUBMIX so connected Bluetooth does not steal USB audio
+                        val ok = applyPreferredMediaDevice(am, submixDev, "REMOTE_SUBMIX", submixDev.address)
+                        hasForcedAudioRoute = ok
+                    } else {
+                        restoreDefaultAudioRouteLocked()
+                    }
+                    0
+                }
+
+                Protocol.AUDIO_ROUTE_PHONE -> {
+                    val speaker = am?.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+                        ?.firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }
+                    val ok = applyPreferredMediaDevice(am, speaker, "BUILTIN_SPEAKER", null)
+                    hasForcedAudioRoute = ok
+                    if (ok) 0 else -1
+                }
+
+                Protocol.AUDIO_ROUTE_BLUETOOTH -> {
+                    if (am == null) return -1
+                    val bt = findConnectedBluetoothOutput(am) ?: return -2
+                    val cmdName = deviceTypeToCmdName(bt.type) ?: "BLUETOOTH_A2DP"
+                    val ok = applyPreferredMediaDevice(am, bt, cmdName, bt.address)
+                    hasForcedAudioRoute = ok
+                    if (ok) 0 else -1
+                }
+
+                else -> -1
+            }
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun createSubmixAudioRecord(
+        shellCtx: Context?,
+        sampleRate: Int,
+        encoding: Int
+    ): AudioRecord? {
+        val minBuf = AudioRecord.getMinBufferSize(sampleRate, AudioFormat.CHANNEL_IN_STEREO, encoding)
+        if (minBuf <= 0) return null
+
+        val bytesPerFrame = AUDIO_CHANNELS * (if (encoding == AudioFormat.ENCODING_PCM_FLOAT) 4 else 2)
+        // Low-latency ring buffer (~30 ms or minBuf*2)
+        val bufSize = maxOf(minBuf * 2, AUDIO_CHUNK_FRAMES * bytesPerFrame * 6)
+
+        val format = AudioFormat.Builder()
+            .setSampleRate(sampleRate)
+            .setChannelMask(AudioFormat.CHANNEL_IN_STEREO)
+            .setEncoding(encoding)
+            .build()
+
+        // Try AudioAttributes with hidden setInternalCapturePreset(REMOTE_SUBMIX) first (scrcpy path)
+        val attrs: AudioAttributes? = try {
+            val ab = AudioAttributes.Builder()
+            AudioAttributes.Builder::class.java
+                .getMethod("setInternalCapturePreset", Int::class.javaPrimitiveType)
+                .invoke(ab, MediaRecorder.AudioSource.REMOTE_SUBMIX)
+            ab.build()
+        } catch (t: Throwable) {
+            Log.w(TAG, "setInternalCapturePreset reflection fallback: ${t.message}")
+            null
+        }
+
+        val builder = AudioRecord.Builder()
+            .setAudioFormat(format)
+            .setBufferSizeInBytes(bufSize)
+
+        if (shellCtx != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            builder.setContext(shellCtx)
+        }
+
+        if (attrs != null) {
+            try {
+                AudioRecord.Builder::class.java
+                    .getMethod("setAudioAttributes", AudioAttributes::class.java)
+                    .invoke(builder, attrs)
+            } catch (_: Throwable) {
+                builder.setAudioSource(MediaRecorder.AudioSource.REMOTE_SUBMIX)
+            }
+        } else {
+            builder.setAudioSource(MediaRecorder.AudioSource.REMOTE_SUBMIX)
+        }
+
+        return try {
+            val rec = builder.build()
+            if (rec.state == AudioRecord.STATE_INITIALIZED) {
+                rec
+            } else {
+                rec.release()
+                null
+            }
+        } catch (t: Throwable) {
+            Log.w(TAG, "AudioRecord(sr=$sampleRate, enc=$encoding) failed: ${t.message}")
+            null
+        }
+    }
+
+    override fun startAudioCapture(writePipe: ParcelFileDescriptor, preferFloat: Boolean): Int {
+        synchronized(lock) {
+            stopAudioCaptureLocked()
+
+            val shellCtx = resolveShellContext()
+            val candidates = if (preferFloat) {
+                listOf(
+                    AudioFormat.ENCODING_PCM_FLOAT to Protocol.AUDIO_FMT_F32LE,
+                    AudioFormat.ENCODING_PCM_16BIT to Protocol.AUDIO_FMT_S16LE
+                )
+            } else {
+                listOf(AudioFormat.ENCODING_PCM_16BIT to Protocol.AUDIO_FMT_S16LE)
+            }
+
+            var rec: AudioRecord? = null
+            var chosenEnc = AudioFormat.ENCODING_PCM_16BIT
+            var protoFmt = Protocol.AUDIO_FMT_S16LE
+
+            for ((enc, pfmt) in candidates) {
+                val trial = createSubmixAudioRecord(shellCtx, AUDIO_SAMPLE_RATE, enc)
+                if (trial != null) {
+                    rec = trial
+                    chosenEnc = enc
+                    protoFmt = pfmt
+                    break
+                }
+            }
+
+            if (rec == null) {
+                Log.e(TAG, "Failed to initialize REMOTE_SUBMIX AudioRecord on uid=${Process.myUid()}")
+                try { writePipe.close() } catch (_: Throwable) {}
+                return -1
+            }
+
+            val bytesPerSample = if (chosenEnc == AudioFormat.ENCODING_PCM_FLOAT) 4 else 2
+            val chunkBytes = AUDIO_CHUNK_FRAMES * AUDIO_CHANNELS * bytesPerSample
+            val bitrateBps = AUDIO_SAMPLE_RATE * AUDIO_CHANNELS * bytesPerSample * 8
+
+            try {
+                rec.startRecording()
+            } catch (t: Throwable) {
+                Log.e(TAG, "AudioRecord.startRecording failed", t)
+                rec.release()
+                try { writePipe.close() } catch (_: Throwable) {}
+                return -2
+            }
+
+            audioRecord = rec
+            audioPipePfd = writePipe
+            audioRunning.set(true)
+
+            val fmtLabel = if (protoFmt == Protocol.AUDIO_FMT_F32LE) "32-bit Float LPCM" else "16-bit LPCM"
+            Log.i(
+                TAG,
+                "Started Studio Lossless Audio capture: ${AUDIO_SAMPLE_RATE}Hz Stereo $fmtLabel " +
+                    "(${String.format("%.2f", bitrateBps / 1e6)} Mbps, 5ms chunks = ${chunkBytes}B)"
+            )
+
+            audioThread = Thread({
+                Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
+                val out = FileOutputStream(writePipe.fileDescriptor)
+                val direct = ByteBuffer.allocateDirect(chunkBytes).order(ByteOrder.LITTLE_ENDIAN)
+                val transfer = ByteArray(chunkBytes)
+
+                try {
+                    // 1. Write 12-byte exd_audio_config_t header first so MirrorForegroundService knows format
+                    val cfg = Protocol.buildAudioConfigPayload(
+                        sampleRate = AUDIO_SAMPLE_RATE,
+                        channels = AUDIO_CHANNELS,
+                        format = protoFmt,
+                        frameSamples = AUDIO_CHUNK_FRAMES,
+                        bitrateBps = bitrateBps
+                    )
+                    out.write(cfg)
+
+                    // 2. Stream raw uncompressed 5ms stereo LPCM chunks continuously
+                    while (audioRunning.get()) {
+                        direct.clear()
+                        val read = rec.read(direct, chunkBytes, AudioRecord.READ_BLOCKING)
+                        if (read > 0) {
+                            direct.position(0)
+                            direct.get(transfer, 0, read)
+                            out.write(transfer, 0, read)
+                        } else if (read < 0) {
+                            Log.w(TAG, "AudioRecord.read returned $read")
+                            break
+                        }
+                    }
+                } catch (e: IOException) {
+                    if (audioRunning.get()) {
+                        Log.i(TAG, "Audio pipe closed (${e.message})")
+                    }
+                } catch (t: Throwable) {
+                    Log.e(TAG, "Audio capture loop error", t)
+                } finally {
+                    try { out.close() } catch (_: Throwable) {}
+                }
+            }, "exynos-audio-cap").apply {
+                isDaemon = true
+                start()
+            }
+
+            return 0
+        }
+    }
+
+    override fun stopAudioCapture() {
+        synchronized(lock) {
+            stopAudioCaptureLocked()
+        }
+    }
+
+    private fun stopAudioCaptureLocked() {
+        audioRunning.set(false)
+        audioRecord?.let { rec ->
+            try { rec.stop() } catch (_: Throwable) {}
+            try { rec.release() } catch (_: Throwable) {}
+        }
+        audioRecord = null
+        audioPipePfd?.let { pfd ->
+            try { pfd.close() } catch (_: Throwable) {}
+        }
+        audioPipePfd = null
+        audioThread?.interrupt()
+        audioThread = null
     }
 
     private fun readSetting(namespace: String, key: String): String? {
@@ -633,8 +955,13 @@ class PrivilegedDisplayService : IPrivilegedDisplayService.Stub {
     }
 
     override fun destroy() {
+        stopAudioCapture()
+        synchronized(lock) {
+            restoreDefaultAudioRouteLocked()
+        }
         stopMirroring()
         restoreNativeDisplay()
+        setKeepScreenAwake(false)
         exitProcess(0)
     }
 }

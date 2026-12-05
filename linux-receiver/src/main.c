@@ -31,10 +31,11 @@ static void sleep_us(unsigned int us) {
 }
 
 typedef struct {
-    exd_decoder_t   *dec;
+    exd_decoder_t    *dec;
+    exd_audio_t      *aud;
     exd_usb_stream_t *stream;
-    atomic_bool      disconnected;
-    bool             verbose;
+    atomic_bool       disconnected;
+    bool              verbose;
 } app_ctx_t;
 
 static void on_usb_packet(const exd_packet_header_t *hdr,
@@ -68,9 +69,23 @@ static void on_usb_packet(const exd_packet_header_t *hdr,
             break;
         }
 
-        case EXD_PKT_AUDIO_FRAME:
-            /* Reserved in protocol v1 for future multiplexed PCM/Opus audio */
+        case EXD_PKT_AUDIO_CONFIG: {
+            if (hdr->payload_len < sizeof(exd_audio_config_t) || !payload || !app->aud) {
+                return;
+            }
+            exd_audio_config_t acfg;
+            memcpy(&acfg, payload, sizeof(acfg));
+            audio_configure(app->aud, &acfg);
             break;
+        }
+
+        case EXD_PKT_AUDIO_FRAME: {
+            if (hdr->payload_len == 0 || !payload || !app->aud) {
+                return;
+            }
+            audio_push_pcm(app->aud, payload, hdr->payload_len);
+            break;
+        }
 
         case EXD_PKT_HEARTBEAT_ACK: {
             if (hdr->payload_len >= sizeof(uint64_t) && payload && app->verbose) {
@@ -182,8 +197,11 @@ int main(int argc, char **argv) {
         return 1;
     }
 
+    exd_audio_t *aud = audio_create(cfg.verbose);
+
     exd_input_t *inp = input_create(&cfg);
     if (!inp) {
+        audio_destroy(aud);
         decoder_destroy(dec);
         libusb_exit(usb_ctx);
         return 1;
@@ -216,6 +234,7 @@ int main(int argc, char **argv) {
 
         app_ctx_t app = {
             .dec = dec,
+            .aud = aud,
             .stream = NULL,
             .disconnected = false,
             .verbose = cfg.verbose,
@@ -291,6 +310,7 @@ int main(int argc, char **argv) {
         fprintf(stderr, "[MAIN] Session ended; releasing USB AOA interface...\n");
         input_unbind_session(inp);
         usb_stream_stop(stream);
+        audio_reset(aud);
         aoa_close(&aoa);
 
         if (!cfg.wait_for_device) {
@@ -300,6 +320,7 @@ int main(int argc, char **argv) {
     }
 
     input_destroy(inp);
+    audio_destroy(aud);
     decoder_destroy(dec);
     libusb_exit(usb_ctx);
     return 0;

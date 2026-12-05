@@ -51,9 +51,10 @@ typedef struct {
 } win_pkt_t;
 
 typedef enum {
-    RENDER_NONE = 0,
+    RENDER_NONE  = 0,
     RENDER_D3D11 = 1,
     RENDER_D3D9  = 2,
+    RENDER_GDI   = 3,
 } render_backend_t;
 
 struct exd_win_decoder {
@@ -74,7 +75,12 @@ struct exd_win_decoder {
     ID3D11VideoProcessorEnumerator *vp_enum;
     ID3D11VideoProcessor        *vp;
     ID3D11VideoProcessorOutputView *vp_out_view;
-    ID3D11Texture2D             *sw_nv12_tex;
+    ID3D11Texture2D             *sw_tex;
+    bool                         d3d11_sw_use_bgra;
+    UINT                         sw_tex_w;
+    UINT                         sw_tex_h;
+    uint8_t                     *sw_stage_buf;
+    size_t                       sw_stage_cap;
     UINT                         vp_in_w;
     UINT                         vp_in_h;
     UINT                         vp_out_w;
@@ -82,7 +88,7 @@ struct exd_win_decoder {
     bool                         allow_tearing;
     bool                         flip_model;
 
-    /* Direct3D 9Ex / D3D9 fallback (100% built into clean Windows 7 SP1 + Wine) */
+    /* Direct3D 9Ex / D3D9 fallback (100% built into clean Windows 7 SP1 + Radeon HD 5450 + Wine) */
     IDirect3D9Ex       *d3d9_ex;
     IDirect3D9         *d3d9;
     IDirect3DDevice9Ex *d3d9_dev_ex;
@@ -93,10 +99,15 @@ struct exd_win_decoder {
     D3DFORMAT           d3d9_surf_fmt;
     bool                d3d9_nv12_ok;
 
+    /* GDI StretchDIBits ultimate failsafe buffer */
+    uint8_t            *gdi_bgra_buf;
+    size_t              gdi_bgra_cap;
+
     /* Window client dimensions */
     int win_w;
     int win_h;
     bool resize_pending;
+    volatile LONG has_presented_frame;
 
     /* FFmpeg HEVC decoder (decode thread) */
     const AVCodec  *codec;
@@ -104,6 +115,8 @@ struct exd_win_decoder {
     AVBufferRef    *hw_device_ctx;
     enum AVPixelFormat hw_pix_fmt;
     bool            hw_decode_active;
+    bool            hw_hevc_unsupported;
+    int             sw_thread_count;
     uint8_t        *csd_buf;
     size_t          csd_len;
     bool            csd_pending;
@@ -128,6 +141,7 @@ struct exd_win_decoder {
     CRITICAL_SECTION   stats_cs;
     exd_viewport_t     viewport;
     exd_stats_t        stats;
+    char               audio_label[32];
     uint64_t           fps_window_start_ns;
     uint64_t           fps_window_frames;
     uint64_t           last_title_update_ns;
@@ -212,7 +226,8 @@ static void d3d11_release_vp(exd_win_decoder_t *dec) {
     if (dec->vp_out_view) { ID3D11VideoProcessorOutputView_Release(dec->vp_out_view); dec->vp_out_view = NULL; }
     if (dec->vp)          { ID3D11VideoProcessor_Release(dec->vp); dec->vp = NULL; }
     if (dec->vp_enum)     { ID3D11VideoProcessorEnumerator_Release(dec->vp_enum); dec->vp_enum = NULL; }
-    if (dec->sw_nv12_tex) { ID3D11Texture2D_Release(dec->sw_nv12_tex); dec->sw_nv12_tex = NULL; }
+    if (dec->sw_tex)      { ID3D11Texture2D_Release(dec->sw_tex); dec->sw_tex = NULL; }
+    dec->sw_tex_w = dec->sw_tex_h = 0;
     dec->vp_in_w = dec->vp_in_h = dec->vp_out_w = dec->vp_out_h = 0;
 }
 
@@ -398,6 +413,69 @@ static void cleanup_d3d11_backend(exd_win_decoder_t *dec) {
     if (dec->mod_d3d11)  { FreeLibrary(dec->mod_d3d11); dec->mod_d3d11 = NULL; }
 }
 
+static bool d3d11_ensure_sw_tex(exd_win_decoder_t *dec, UINT in_w, UINT in_h) {
+    UINT tw = (in_w + 1u) & ~1u;
+    UINT th = (in_h + 1u) & ~1u;
+    if (dec->sw_tex && dec->sw_tex_w == tw && dec->sw_tex_h == th) {
+        return true;
+    }
+    if (dec->sw_tex) {
+        ID3D11Texture2D_Release(dec->sw_tex);
+        dec->sw_tex = NULL;
+    }
+
+    /* Try D3D11_USAGE_DEFAULT + NV12 first (spec-legal on DX11 GPUs; uploaded via UpdateSubresource) */
+    if (!dec->d3d11_sw_use_bgra) {
+        D3D11_TEXTURE2D_DESC td;
+        memset(&td, 0, sizeof(td));
+        td.Width = tw;
+        td.Height = th;
+        td.MipLevels = 1;
+        td.ArraySize = 1;
+        td.Format = DXGI_FORMAT_NV12;
+        td.SampleDesc.Count = 1;
+        td.Usage = D3D11_USAGE_DEFAULT;
+        td.BindFlags = 0;
+
+        if (SUCCEEDED(ID3D11Device_CreateTexture2D(dec->d3d11_dev, &td, NULL, &dec->sw_tex)) && dec->sw_tex) {
+            /* Probe VideoProcessorInputView immediately so legacy GPUs (e.g. HD 5450) fall back cleanly */
+            D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC iv;
+            memset(&iv, 0, sizeof(iv));
+            iv.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
+            ID3D11VideoProcessorInputView *test_iv = NULL;
+            if (SUCCEEDED(ID3D11VideoDevice_CreateVideoProcessorInputView(
+                    dec->vid_dev, (ID3D11Resource *)dec->sw_tex, dec->vp_enum, &iv, &test_iv)) && test_iv) {
+                ID3D11VideoProcessorInputView_Release(test_iv);
+                dec->sw_tex_w = tw;
+                dec->sw_tex_h = th;
+                return true;
+            }
+            ID3D11Texture2D_Release(dec->sw_tex);
+            dec->sw_tex = NULL;
+        }
+        /* Adapter does not support NV12 VideoProcessor input — switch to universal BGRA texture */
+        dec->d3d11_sw_use_bgra = true;
+    }
+
+    D3D11_TEXTURE2D_DESC td;
+    memset(&td, 0, sizeof(td));
+    td.Width = tw;
+    td.Height = th;
+    td.MipLevels = 1;
+    td.ArraySize = 1;
+    td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    td.SampleDesc.Count = 1;
+    td.Usage = D3D11_USAGE_DEFAULT;
+    td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+
+    if (FAILED(ID3D11Device_CreateTexture2D(dec->d3d11_dev, &td, NULL, &dec->sw_tex)) || !dec->sw_tex) {
+        return false;
+    }
+    dec->sw_tex_w = tw;
+    dec->sw_tex_h = th;
+    return true;
+}
+
 static bool d3d11_render_frame(exd_win_decoder_t *dec, const AVFrame *frame) {
     if (dec->resize_pending && dec->win_w > 0 && dec->win_h > 0) {
         d3d11_release_vp(dec);
@@ -423,7 +501,7 @@ static bool d3d11_render_frame(exd_win_decoder_t *dec, const AVFrame *frame) {
         src_tex = (ID3D11Texture2D *)frame->data[0];
         array_slice = (UINT)(intptr_t)frame->data[1];
     } else {
-        /* CPU fallback frame -> upload to dynamic NV12 texture on GPU */
+        /* CPU fallback frame -> upload via spec-legal UpdateSubresource (NV12 or BGRA on legacy DX11 GPUs) */
         AVFrame *sw = NULL;
         const AVFrame *f = frame;
         if (frame->format == AV_PIX_FMT_DXVA2_VLD) {
@@ -437,55 +515,60 @@ static bool d3d11_render_frame(exd_win_decoder_t *dec, const AVFrame *frame) {
             f = sw;
         }
 
-        if (!dec->sw_nv12_tex) {
-            D3D11_TEXTURE2D_DESC td;
-            memset(&td, 0, sizeof(td));
-            td.Width = (in_w + 1u) & ~1u;
-            td.Height = (in_h + 1u) & ~1u;
-            td.MipLevels = 1;
-            td.ArraySize = 1;
-            td.Format = DXGI_FORMAT_NV12;
-            td.SampleDesc.Count = 1;
-            td.Usage = D3D11_USAGE_DYNAMIC;
-            td.BindFlags = D3D11_BIND_DECODER;
-            td.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
-            if (FAILED(ID3D11Device_CreateTexture2D(dec->d3d11_dev, &td, NULL, &dec->sw_nv12_tex))) {
-                td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-                if (FAILED(ID3D11Device_CreateTexture2D(dec->d3d11_dev, &td, NULL, &dec->sw_nv12_tex))) {
-                    if (sw) av_frame_free(&sw);
-                    return false;
-                }
-            }
+        if (!d3d11_ensure_sw_tex(dec, in_w, in_h)) {
+            if (sw) av_frame_free(&sw);
+            return false;
         }
 
-        D3D11_MAPPED_SUBRESOURCE mapped;
-        if (SUCCEEDED(ID3D11DeviceContext_Map(dec->d3d11_ctx, (ID3D11Resource *)dec->sw_nv12_tex,
-                                              0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
-            uint8_t *dst_y = (uint8_t *)mapped.pData;
-            for (UINT y = 0; y < in_h; y++) {
-                memcpy(dst_y + y * mapped.RowPitch, f->data[0] + y * f->linesize[0], in_w);
+        UINT tw = dec->sw_tex_w;
+        UINT th = dec->sw_tex_h;
+
+        if (!dec->d3d11_sw_use_bgra) {
+            size_t need = (size_t)tw * (size_t)th * 3u / 2u;
+            if (dec->sw_stage_cap < need) {
+                uint8_t *nb = (uint8_t *)realloc(dec->sw_stage_buf, need);
+                if (!nb) { if (sw) av_frame_free(&sw); return false; }
+                dec->sw_stage_buf = nb;
+                dec->sw_stage_cap = need;
             }
-            uint8_t *dst_uv = dst_y + ((in_h + 1u) & ~1u) * mapped.RowPitch;
+            uint8_t *dst_y = dec->sw_stage_buf;
+            for (UINT y = 0; y < in_h; y++) {
+                memcpy(dst_y + (size_t)y * tw, f->data[0] + y * f->linesize[0], in_w);
+            }
+            uint8_t *dst_uv = dst_y + (size_t)tw * th;
             UINT ch = in_h / 2, cw = in_w / 2;
             if (f->format == AV_PIX_FMT_NV12) {
                 for (UINT y = 0; y < ch; y++) {
-                    memcpy(dst_uv + y * mapped.RowPitch, f->data[1] + y * f->linesize[1], in_w);
+                    memcpy(dst_uv + (size_t)y * tw, f->data[1] + y * f->linesize[1], in_w);
                 }
             } else {
                 for (UINT y = 0; y < ch; y++) {
                     const uint8_t *pu = f->data[1] + y * f->linesize[1];
                     const uint8_t *pv = f->data[2] + y * f->linesize[2];
-                    uint8_t *row = dst_uv + y * mapped.RowPitch;
+                    uint8_t *row = dst_uv + (size_t)y * tw;
                     for (UINT x = 0; x < cw; x++) {
                         row[2 * x]     = pu[x];
                         row[2 * x + 1] = pv[x];
                     }
                 }
             }
-            ID3D11DeviceContext_Unmap(dec->d3d11_ctx, (ID3D11Resource *)dec->sw_nv12_tex, 0);
+            ID3D11DeviceContext_UpdateSubresource(dec->d3d11_ctx, (ID3D11Resource *)dec->sw_tex,
+                                                  0, NULL, dec->sw_stage_buf, tw, 0);
+        } else {
+            size_t need = (size_t)tw * (size_t)th * 4u;
+            if (dec->sw_stage_cap < need) {
+                uint8_t *nb = (uint8_t *)realloc(dec->sw_stage_buf, need);
+                if (!nb) { if (sw) av_frame_free(&sw); return false; }
+                dec->sw_stage_buf = nb;
+                dec->sw_stage_cap = need;
+            }
+            convert_yuv_to_bgra(f, dec->sw_stage_buf, (int)(tw * 4u));
+            ID3D11DeviceContext_UpdateSubresource(dec->d3d11_ctx, (ID3D11Resource *)dec->sw_tex,
+                                                  0, NULL, dec->sw_stage_buf, tw * 4u, 0);
         }
+
         if (sw) av_frame_free(&sw);
-        src_tex = dec->sw_nv12_tex;
+        src_tex = dec->sw_tex;
         array_slice = 0;
     }
 
@@ -709,12 +792,101 @@ static bool d3d9_render_frame(exd_win_decoder_t *dec, const AVFrame *frame) {
 }
 
 /* ============================================================================
- * FFmpeg HEVC Hardware Decoder (D3D11VA -> DXVA2 -> AVX2/SSE4 CPU)
+ * Win32 GDI StretchDIBits Ultimate Failsafe (Works on literally any Windows GPU)
+ * ============================================================================ */
+static bool gdi_render_frame(exd_win_decoder_t *dec, const AVFrame *frame) {
+    AVFrame *sw = NULL;
+    const AVFrame *f = frame;
+    if (frame->format == AV_PIX_FMT_DXVA2_VLD || frame->format == AV_PIX_FMT_D3D11) {
+        sw = av_frame_alloc();
+        if (!sw) return false;
+        sw->format = AV_PIX_FMT_NV12;
+        if (av_hwframe_transfer_data(sw, frame, 0) < 0) {
+            av_frame_free(&sw);
+            return false;
+        }
+        f = sw;
+    }
+
+    int w = f->width;
+    int h = f->height;
+    size_t need = (size_t)w * (size_t)h * 4u;
+    if (dec->gdi_bgra_cap < need) {
+        uint8_t *nb = (uint8_t *)realloc(dec->gdi_bgra_buf, need);
+        if (!nb) { if (sw) av_frame_free(&sw); return false; }
+        dec->gdi_bgra_buf = nb;
+        dec->gdi_bgra_cap = need;
+    }
+    convert_yuv_to_bgra(f, dec->gdi_bgra_buf, w * 4);
+    if (sw) av_frame_free(&sw);
+
+    HDC hdc = GetDC(dec->hwnd);
+    if (!hdc) return false;
+
+    RECT dst_rc;
+    compute_aspect_rect(dec, dec->win_w, dec->win_h, w, h, &dst_rc);
+
+    /* Fill letterbox bars if aspect ratio differs */
+    HBRUSH blk = (HBRUSH)GetStockObject(BLACK_BRUSH);
+    if (dst_rc.left > 0) {
+        RECT r = { 0, 0, dst_rc.left, dec->win_h };
+        FillRect(hdc, &r, blk);
+        RECT r2 = { dst_rc.right, 0, dec->win_w, dec->win_h };
+        FillRect(hdc, &r2, blk);
+    }
+    if (dst_rc.top > 0) {
+        RECT r = { 0, 0, dec->win_w, dst_rc.top };
+        FillRect(hdc, &r, blk);
+        RECT r2 = { 0, dst_rc.bottom, dec->win_w, dec->win_h };
+        FillRect(hdc, &r2, blk);
+    }
+
+    BITMAPINFO bmi;
+    memset(&bmi, 0, sizeof(bmi));
+    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth = w;
+    bmi.bmiHeader.biHeight = -h; /* Top-down DIB */
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+
+    SetStretchBltMode(hdc, HALFTONE);
+    StretchDIBits(hdc,
+                  dst_rc.left, dst_rc.top,
+                  dst_rc.right - dst_rc.left, dst_rc.bottom - dst_rc.top,
+                  0, 0, w, h,
+                  dec->gdi_bgra_buf, &bmi, DIB_RGB_COLORS, SRCCOPY);
+    ReleaseDC(dec->hwnd, hdc);
+    return true;
+}
+
+static void update_backend_name(exd_win_decoder_t *dec) {
+    const char *gfx = (dec->backend == RENDER_D3D11) ? "D3D11"
+                    : (dec->backend == RENDER_D3D9)  ? "D3D9Ex"
+                    : "GDI";
+    EnterCriticalSection(&dec->stats_cs);
+    if (dec->hw_decode_active && !dec->hw_hevc_unsupported) {
+        snprintf(dec->stats.backend_name, sizeof(dec->stats.backend_name), "%s+%s",
+                 (dec->hw_pix_fmt == AV_PIX_FMT_D3D11) ? "D3D11VA" : "DXVA2", gfx);
+    } else {
+        snprintf(dec->stats.backend_name, sizeof(dec->stats.backend_name), "CPU-%dT+%s",
+                 dec->sw_thread_count > 0 ? dec->sw_thread_count : 1, gfx);
+    }
+    LeaveCriticalSection(&dec->stats_cs);
+}
+
+/* ============================================================================
+ * FFmpeg HEVC Hardware Decoder (D3D11VA -> DXVA2 -> Multi-Thread SSE4/AVX CPU)
  * ============================================================================ */
 static enum AVPixelFormat get_hw_format(AVCodecContext *ctx, const enum AVPixelFormat *fmts) {
     exd_win_decoder_t *dec = (exd_win_decoder_t *)ctx->opaque;
     for (const enum AVPixelFormat *p = fmts; *p != AV_PIX_FMT_NONE; p++) {
         if (*p == dec->hw_pix_fmt) return *p;
+    }
+    /* GPU (e.g. Radeon HD 5450 UVD 2.2) lacks HEVC HW decode -> flag multi-thread CPU reopen! */
+    dec->hw_hevc_unsupported = true;
+    for (const enum AVPixelFormat *p = fmts; *p != AV_PIX_FMT_NONE; p++) {
+        if (*p == AV_PIX_FMT_YUV420P || *p == AV_PIX_FMT_NV12) return *p;
     }
     return fmts[0];
 }
@@ -724,7 +896,7 @@ static void close_ffmpeg(exd_win_decoder_t *dec) {
 }
 
 static bool init_hw_device(exd_win_decoder_t *dec) {
-    if (dec->cfg.force_sw_decode) return false;
+    if (dec->cfg.force_sw_decode || dec->hw_hevc_unsupported) return false;
     if (dec->hw_device_ctx) return true;
 
     /* Path 1: Share our exact ID3D11Device for ZERO-COPY D3D11VA (Win8/10/11 & Win7 Platform Update) */
@@ -774,15 +946,17 @@ static int open_ffmpeg(exd_win_decoder_t *dec) {
         dec->codec_ctx->hw_device_ctx = av_buffer_ref(dec->hw_device_ctx);
         dec->codec_ctx->get_format = get_hw_format;
         dec->codec_ctx->thread_count = 1;
+        dec->sw_thread_count = 1;
     } else {
-        /* Multi-threaded AVX2/SSE4 slice decode (zero frame-delay!) */
+        /* Multi-threaded SSE4/AVX CPU decode (capped at 4 threads: fast on i5-2400 with minimal pipeline) */
         SYSTEM_INFO si;
         GetSystemInfo(&si);
         int threads = (int)si.dwNumberOfProcessors;
-        if (threads > 8) threads = 8;
+        if (threads > 4) threads = 4;
         if (threads < 2) threads = 2;
+        dec->sw_thread_count = threads;
         dec->codec_ctx->thread_count = threads;
-        dec->codec_ctx->thread_type = FF_THREAD_SLICE;
+        dec->codec_ctx->thread_type = FF_THREAD_FRAME | FF_THREAD_SLICE;
     }
 
     AVDictionary *opts = NULL;
@@ -794,13 +968,7 @@ static int open_ffmpeg(exd_win_decoder_t *dec) {
         return rc;
     }
 
-    EnterCriticalSection(&dec->stats_cs);
-    snprintf(dec->stats.backend_name, sizeof(dec->stats.backend_name), "%s+%s",
-             dec->hw_decode_active
-                 ? (dec->hw_pix_fmt == AV_PIX_FMT_D3D11 ? "D3D11VA" : "DXVA2")
-                 : "CPU-SIMD",
-             dec->backend == RENDER_D3D11 ? "D3D11" : "D3D9Ex");
-    LeaveCriticalSection(&dec->stats_cs);
+    update_backend_name(dec);
     return 0;
 }
 
@@ -906,6 +1074,15 @@ static DWORD WINAPI decode_thread_fn(LPVOID arg) {
             }
         }
 
+        /* If legacy GPU (e.g. HD 5450) rejected HEVC HW decode, switch immediately to multi-core CPU SIMD! */
+        if (dec->hw_hevc_unsupported && dec->hw_decode_active) {
+            if (dec->cfg.verbose) {
+                fprintf(stderr, "[WIN-DEC] GPU lacks HEVC HW decode — switching to multi-core CPU SIMD\n");
+            }
+            dec->csd_pending = (dec->csd_buf && dec->csd_len > 0);
+            open_ffmpeg(dec);
+        }
+
         free(merged);
         free(item.data);
     }
@@ -948,11 +1125,12 @@ exd_win_decoder_t *win_decoder_create(HWND hwnd, const exd_win_config_t *cfg) {
         if (!ok) cleanup_d3d9_backend(dec);
     }
     if (!ok) {
-        fprintf(stderr, "[WIN-GFX] Failed to initialize both Direct3D 11 and Direct3D 9Ex!\n");
-        win_decoder_destroy(dec);
-        return NULL;
+        /* Guaranteed fallback so even legacy/headless/RDP drivers still display video */
+        dec->backend = RENDER_GDI;
+        ok = true;
     }
 
+    snprintf(dec->audio_label, sizeof(dec->audio_label), "Standby");
     dec->fps_window_start_ns = exd_now_ns();
     dec->thread_running = true;
     dec->decode_thread = CreateThread(NULL, 0, decode_thread_fn, dec, 0, NULL);
@@ -980,6 +1158,8 @@ void win_decoder_destroy(exd_win_decoder_t *dec) {
 
     cleanup_d3d11_backend(dec);
     cleanup_d3d9_backend(dec);
+    free(dec->sw_stage_buf);
+    free(dec->gdi_bgra_buf);
 
     DeleteCriticalSection(&dec->q_cs);
     DeleteCriticalSection(&dec->slot_cs);
@@ -1078,8 +1258,34 @@ int win_decoder_present_latest(exd_win_decoder_t *dec) {
     bool ok = false;
     if (dec->backend == RENDER_D3D11) {
         ok = d3d11_render_frame(dec, frame);
+        if (!ok) {
+            /* Automatic live hot-fallback on legacy DX11 drivers (e.g. Radeon HD 5450): D3D11 -> D3D9Ex -> GDI */
+            if (dec->cfg.verbose) {
+                fprintf(stderr, "[WIN-GFX] D3D11 present failed — hot-falling back to D3D9Ex/GDI\n");
+            }
+            cleanup_d3d11_backend(dec);
+            if (init_d3d9_backend(dec)) {
+                dec->backend = RENDER_D3D9;
+                update_backend_name(dec);
+                ok = d3d9_render_frame(dec, frame);
+            }
+            if (!ok) {
+                cleanup_d3d9_backend(dec);
+                dec->backend = RENDER_GDI;
+                update_backend_name(dec);
+                ok = gdi_render_frame(dec, frame);
+            }
+        }
     } else if (dec->backend == RENDER_D3D9) {
         ok = d3d9_render_frame(dec, frame);
+        if (!ok) {
+            cleanup_d3d9_backend(dec);
+            dec->backend = RENDER_GDI;
+            update_backend_name(dec);
+            ok = gdi_render_frame(dec, frame);
+        }
+    } else if (dec->backend == RENDER_GDI) {
+        ok = gdi_render_frame(dec, frame);
     }
 
     uint64_t present_ns = exd_now_ns();
@@ -1087,6 +1293,8 @@ int win_decoder_present_latest(exd_win_decoder_t *dec) {
     av_frame_free(&frame);
 
     if (!ok) return 0;
+
+    InterlockedExchange(&dec->has_presented_frame, 1);
 
     EnterCriticalSection(&dec->stats_cs);
     dec->stats.frames_presented++;
@@ -1102,18 +1310,49 @@ int win_decoder_present_latest(exd_win_decoder_t *dec) {
     bool update_title = (present_ns - dec->last_title_update_ns >= 500000000ULL);
     if (update_title) dec->last_title_update_ns = present_ns;
     exd_stats_t snap = dec->stats;
+    char aud_snap[32];
+    strncpy(aud_snap, dec->audio_label, sizeof(aud_snap) - 1);
+    aud_snap[sizeof(aud_snap) - 1] = '\0';
     LeaveCriticalSection(&dec->stats_cs);
 
     if (update_title) {
         wchar_t title[256];
         swprintf(title, 256,
-                 L"Exynos Xclipse Mirror | %ux%u | %.1f FPS | %hs | Host %.2f ms (dec %.2f ms) | skip %llu",
+                 L"Exynos USB Video | %ux%u | %.1f FPS | %hs | Audio %hs | Host %.2f ms",
                  snap.width, snap.height, snap.fps, snap.backend_name,
-                 snap.avg_rx_to_present_ms, snap.avg_decode_ms,
-                 (unsigned long long)snap.frames_superseded);
+                 aud_snap, snap.avg_rx_to_present_ms);
         SetWindowTextW(dec->hwnd, title);
     }
     return 1;
+}
+
+void win_decoder_reset_session(exd_win_decoder_t *dec) {
+    if (!dec) return;
+    InterlockedExchange(&dec->has_presented_frame, 0);
+    EnterCriticalSection(&dec->slot_cs);
+    if (dec->latest_frame) {
+        av_frame_free(&dec->latest_frame);
+        dec->latest_frame = NULL;
+    }
+    dec->has_new_frame = false;
+    LeaveCriticalSection(&dec->slot_cs);
+    EnterCriticalSection(&dec->stats_cs);
+    snprintf(dec->audio_label, sizeof(dec->audio_label), "Standby");
+    LeaveCriticalSection(&dec->stats_cs);
+    InvalidateRect(dec->hwnd, NULL, FALSE);
+}
+
+bool win_decoder_has_frame(exd_win_decoder_t *dec) {
+    if (!dec) return false;
+    return InterlockedCompareExchange(&dec->has_presented_frame, 0, 0) != 0;
+}
+
+void win_decoder_set_audio_label(exd_win_decoder_t *dec, const char *label) {
+    if (!dec || !label) return;
+    EnterCriticalSection(&dec->stats_cs);
+    strncpy(dec->audio_label, label, sizeof(dec->audio_label) - 1);
+    dec->audio_label[sizeof(dec->audio_label) - 1] = '\0';
+    LeaveCriticalSection(&dec->stats_cs);
 }
 
 void win_decoder_get_viewport(exd_win_decoder_t *dec, exd_viewport_t *vp) {

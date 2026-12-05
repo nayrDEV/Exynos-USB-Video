@@ -40,7 +40,7 @@ class UsbAoaTransport(
         fun onDisconnected(reason: String)
     }
 
-    private class TxPacket(initialCap: Int) {
+    private class TxPacket(initialCap: Int, val isAudioSlot: Boolean = false) {
         var data: ByteArray = ByteArray(initialCap)
         var length: Int = 0
         var isControl: Boolean = false
@@ -55,8 +55,10 @@ class UsbAoaTransport(
 
     companion object {
         private const val TAG = "UsbAoaTransport"
-        private const val TX_POOL_SLOTS = 6
-        private const val INITIAL_SLOT_CAP = 384 * 1024
+        private const val VIDEO_POOL_SLOTS = 6
+        private const val AUDIO_POOL_SLOTS = 16
+        private const val INITIAL_VIDEO_CAP = 384 * 1024
+        private const val INITIAL_AUDIO_CAP = 8192
         private const val USB_HS_MAX_PKT = 512
     }
 
@@ -70,13 +72,17 @@ class UsbAoaTransport(
     private val txSeq = AtomicInteger(0)
     private val needIdrSync = AtomicBoolean(false)
 
-    // Bounded lock-free-style slot pool: zero per-frame GC allocation
-    private val freePool = ArrayBlockingQueue<TxPacket>(TX_POOL_SLOTS)
-    private val txQueue = ArrayBlockingQueue<TxPacket>(TX_POOL_SLOTS)
+    // Separate video & audio zero-GC pools feeding the single USB Bulk IN writer thread
+    private val freePool = ArrayBlockingQueue<TxPacket>(VIDEO_POOL_SLOTS)
+    private val audioFreePool = ArrayBlockingQueue<TxPacket>(AUDIO_POOL_SLOTS)
+    private val txQueue = ArrayBlockingQueue<TxPacket>(VIDEO_POOL_SLOTS + AUDIO_POOL_SLOTS + 4)
 
     init {
-        repeat(TX_POOL_SLOTS) {
-            freePool.offer(TxPacket(INITIAL_SLOT_CAP))
+        repeat(VIDEO_POOL_SLOTS) {
+            freePool.offer(TxPacket(INITIAL_VIDEO_CAP, isAudioSlot = false))
+        }
+        repeat(AUDIO_POOL_SLOTS) {
+            audioFreePool.offer(TxPacket(INITIAL_AUDIO_CAP, isAudioSlot = true))
         }
     }
 
@@ -194,6 +200,43 @@ class UsbAoaTransport(
         }
     }
 
+    fun sendAudioConfig(configPayload12B: ByteArray) {
+        enqueueControlPacket(
+            type = Protocol.PKT_AUDIO_CONFIG,
+            flags = Protocol.FLAG_CODEC_CONFIG,
+            payload = configPayload12B,
+            timestampNs = SystemClock.elapsedRealtimeNanos()
+        )
+    }
+
+    /**
+     * Non-blocking zero-GC enqueue of 5ms uncompressed LPCM audio chunk onto USB Bulk IN.
+     */
+    fun sendAudioFrame(pcm: ByteArray, offset: Int, size: Int, timestampNs: Long) {
+        if (!running.get() || size <= 0) return
+        val slot = audioFreePool.poll() ?: return // Drop silently if USB momentarily stalled
+        val total = Protocol.HEADER_SIZE + size
+        slot.ensureCapacity(total)
+        slot.isControl = false
+        slot.length = total
+
+        val seq = txSeq.incrementAndGet()
+        Protocol.writeHeader(slot.data, 0, Protocol.PKT_AUDIO_FRAME, Protocol.FLAG_NONE, seq, size, timestampNs)
+        System.arraycopy(pcm, offset, slot.data, Protocol.HEADER_SIZE, size)
+
+        if (!txQueue.offer(slot)) {
+            audioFreePool.offer(slot)
+        }
+    }
+
+    private fun releaseSlot(pkt: TxPacket) {
+        if (pkt.isAudioSlot) {
+            audioFreePool.offer(pkt)
+        } else {
+            freePool.offer(pkt)
+        }
+    }
+
     private fun enqueueControlPacket(
         type: Byte,
         flags: Short,
@@ -201,7 +244,7 @@ class UsbAoaTransport(
         timestampNs: Long
     ) {
         if (!running.get()) return
-        val slot = freePool.poll() ?: TxPacket(Protocol.HEADER_SIZE + payload.size)
+        val slot = audioFreePool.poll() ?: TxPacket(Protocol.HEADER_SIZE + payload.size, isAudioSlot = true)
         val total = Protocol.HEADER_SIZE + payload.size
         slot.ensureCapacity(total)
         slot.isControl = true
@@ -214,8 +257,7 @@ class UsbAoaTransport(
         }
 
         if (!txQueue.offer(slot)) {
-            // Evict oldest video slot so control packets (VIDEO_CONFIG / HEARTBEAT) never drop
-            txQueue.poll()?.let { freePool.offer(it) }
+            txQueue.poll()?.let { releaseSlot(it) }
             txQueue.offer(slot)
         }
     }
@@ -228,13 +270,13 @@ class UsbAoaTransport(
             while (running.get()) {
                 val pkt = txQueue.take()
                 if (!running.get()) {
-                    freePool.offer(pkt)
+                    releaseSlot(pkt)
                     break
                 }
                 try {
                     out.write(pkt.data, 0, pkt.length)
                 } finally {
-                    freePool.offer(pkt)
+                    releaseSlot(pkt)
                 }
             }
         } catch (_: InterruptedException) {

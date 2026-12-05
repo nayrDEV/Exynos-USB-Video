@@ -138,6 +138,17 @@ int               usb_stream_request_idr(exd_usb_stream_t *stream);
 int               usb_stream_toggle_benchmark(exd_usb_stream_t *stream, uint8_t mode);
 
 /* ============================================================================
+ * Studio Lossless LPCM Audio Output (SDL2 Audio on Desktop)
+ * ============================================================================ */
+typedef struct exd_audio exd_audio_t;
+
+exd_audio_t *audio_create(bool verbose);
+void         audio_destroy(exd_audio_t *aud);
+int          audio_configure(exd_audio_t *aud, const exd_audio_config_t *acfg);
+void         audio_push_pcm(exd_audio_t *aud, const uint8_t *pcm, size_t len);
+void         audio_reset(exd_audio_t *aud);
+
+/* ============================================================================
  * Input Forwarder (SDL2 Desktop / evdev Radxa + AOA HID Gamepad)
  * ============================================================================ */
 typedef struct exd_input exd_input_t;

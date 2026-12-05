@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.18)
-project(exynos_xclipse_receiver VERSION 1.0.0 LANGUAGES C)
+project(exynos_xclipse_receiver VERSION 0.2.0 LANGUAGES C)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -21,6 +21,7 @@ set(COMMON_SOURCES
     src/main.c
     src/aoa_handshake.c
     src/usb_stream.c
+    src/audio_linux.c
     src/input_forwarder.c
 )
 

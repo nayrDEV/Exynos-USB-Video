@@ -1,9 +1,12 @@
-# Exynos USB Video (`v0.1.0-beta`)
+# Exynos USB Video (`v0.2.0`)
 
-Espelhamento de vídeo **ultra-low latency** via **USB 2.0 (480 Mbps)** criado exclusivamente para smartphones **Samsung Galaxy com SoC Exynos e GPU AMD RDNA Xclipse** (ex.: **Galaxy A55 / Exynos 1480 / Xclipse 530**, **A56 / Exynos 1580 / Xclipse 540**) que não possuem saída de vídeo USB-C (DisplayPort Alt Mode / USB 3.x) nem Samsung DeX nativo.
+Espelhamento de vídeo **ultra-low latency** + **áudio Studio Lossless** via **USB 2.0 (480 Mbps)** criado exclusivamente para smartphones **Samsung Galaxy com SoC Exynos e GPU AMD RDNA Xclipse** (ex.: **Galaxy A55 / Exynos 1480 / Xclipse 530**, **A56 / Exynos 1580 / Xclipse 540**) que não possuem saída de vídeo USB-C (DisplayPort Alt Mode / USB 3.x) nem Samsung DeX nativo.
 
-> **Versão Beta `0.1.0-beta` — Escopo atual:**
-> - **Apenas vídeo + controles (mouse, teclado e gamepad)** — **sem áudio** nesta beta (o cabeçalho binário já reserva o pacote `0x03` para áudio futuro).
+> **Novidades da versão `v0.2.0` (ver [CHANGELOG.md](CHANGELOG.md)):**
+> - **Áudio Studio Lossless via USB 2.0 (sem compressão, 0,0 ms de latência de codec):** captura **48 kHz Estéreo 32-bit IEEE Float LPCM (3,07 Mbps)** direto do sistema via Shizuku (`REMOTE_SUBMIX`, fallback 16-bit 1,54 Mbps), reproduzido em C11 no Linux (SDL2 Audio) e Windows 7+ (WinMM `waveOut`).
+> - **Seletor de Saída de Áudio no próprio app:** troque ao vivo (sem piscar o vídeo) entre **USB (PC)**, **Celular (Alto-falante)** e **Bluetooth** direto no app ou pela notificação.
+> - **Tela sempre acesa automática:** impede a tela do celular de apagar enquanto espelha e restaura seu tempo de tela original ao desconectar.
+> - **Windows 7 SP1 – 11 com diagnóstico WinUSB/Zadig integrado + suporte garantido a PCs/GPUs antigas** (ex.: Dell OptiPlex 390 / Core i5-2400 + Radeon HD 5450): checagem via Windows SetupAPI na tela, atalhos `[Z]` (Zadig) e `[D]` (Gerenciador de Dispositivos), decodificação CPU multi-core automática e fallback `D3D11 → D3D9Ex → GDI`.
 > - **Atualmente precisa de um PC** rodando o receptor (**Linux AppImage** ou **Windows 7+ `.exe`**).
 > - **Zero Root no Android** — usa apenas **Shizuku (`uid=2000`)**.
 > - **Verificação estrita de hardware:** o app valida na inicialização tanto o SoC Samsung Exynos (`Build.SOC_MODEL` / `s5e*`) quanto o renderizador EGL contendo `"Xclipse"`, recusando aparelhos incompatíveis de forma limpa.
@@ -14,88 +17,53 @@ Espelhamento de vídeo **ultra-low latency** via **USB 2.0 (480 Mbps)** criado e
 
 O projeto foi desenhado para exigir o mínimo possível de configuração manual:
 
-1. **Handshake USB AOA 2.0 automático:** ao plugar o celular no PC com o receptor aberto, o receptor detecta automaticamente qualquer dispositivo Samsung (`VID 0x04E8`), negocia o protocolo **Android Open Accessory 2.0**, chaveia o celular para `18D1:2D00/2D01` e acorda o app no Android em **0 ms** (`UsbAttachActivity`) sem gastar CPU em segundo plano quando desconectado.
+1. **Handshake USB AOA 2.0 automático + Diagnóstico WinUSB no Windows:** ao plugar o celular no PC com o receptor aberto, o receptor detecta automaticamente qualquer dispositivo Samsung (`VID 0x04E8`), negocia o protocolo **Android Open Accessory 2.0**, chaveia o celular para `18D1:2D00/2D01` e acorda o app no Android em **0 ms** (`UsbAttachActivity`). No Windows, se faltar o driver **WinUSB**, a própria janela mostra o `VID:PID`, o driver conflitante e o passo a passo guiado do **Zadig**.
 2. **Resolução, taxa de atualização e rotação automáticas:** o daemon Android lê a geometria nativa real do `Display 0` (ex.: `1080x2340 @ 120 Hz` no Galaxy A55) e reconfigura o codificador + receptor automaticamente sempre que você gira o aparelho (retrato ↔ paisagem) ou alterna o modo **16:9 SmartView (`1920x1080`)**.
 3. **Detecção automática de aceleração em hardware no receptor:**
    - **Linux:** tenta **VA-API + Zero-Copy EGL DMA-BUF (GLES3)** automaticamente; se o driver/compositor não suportar importação DMA-BUF, cai sozinho para upload NV12 ou decodificação CPU.
-   - **Windows 7 SP1 – 11:** tenta **D3D11VA Zero-Copy + `VideoProcessorBlt`** (com flip-discard / tearing no Win10/11); em Windows 7 limpo ou GPUs antigas cai automaticamente para **DXVA2 + Direct3D 9Ex `StretchRect`** e, se a GPU não tiver decodificador HEVC, usa **AVX2/SSE4 multi-thread** na CPU.
-4. **Restauração automática de tela:** se o modo **16:9 SmartView (`1920x1080`)** estiver ativo, o serviço restaura automaticamente a resolução nativa (`1080x2340`) e destrava a rotação assim que você para o espelhamento, desconecta o cabo USB ou o processo é encerrado.
-5. **Recuperação automática de stream:** qualquer lacuna na sequência de pacotes USB dispara um pedido instantâneo de quadro-chave (`EXD_PKT_CTRL_IDR_REQ`) pelo canal USB Bulk OUT, evitando imagem corrompida.
+   - **Windows 7 SP1 – 11:** tenta **D3D11VA Zero-Copy + `VideoProcessorBlt`** (com flip-discard / tearing no Win10/11); se a GPU não tiver HEVC em hardware (ex.: Radeon HD 5450) ou for Windows 7 limpo, muda automaticamente para **CPU SIMD multi-core** (SSE4.2 / AVX1 / AVX2) + fallback em tempo real **`D3D11 → D3D9Ex → GDI StretchDIBits`**.
+4. **Restauração automática de tela, áudio e energia:** ao parar o espelhamento ou desconectar o cabo USB, o serviço restaura automaticamente a resolução nativa, a rotação, o roteamento de áudio do sistema (`AUTO`) e o tempo de tela original.
+5. **Recuperação automática de stream:** qualquer lacuna na sequência de pacotes USB dispara um pedido instantâneo de quadro-chave (`EXD_PKT_CTRL_IDR_REQ`) pelo canal USB Bulk OUT e reenvia a configuração de áudio.
 
 ---
 
-## Como Funciona — O Caminho Completo da Conversão de Vídeo
+## Como Funciona — O Caminho Completo de Vídeo + Áudio
 
-Em vez de usar `adb forward` + TCP/IP + captura de tela via CPU (que gera atraso, jitter e alto uso de processador), o **Exynos USB Video** move o quadro quase inteiro **dentro do silício dedicado** (GPU → MFC → USB 2.0 → VPU/VA-API/D3D11VA → Tela):
+Em vez de usar `adb forward` + TCP/IP + captura de tela via CPU (que gera atraso, jitter e alto uso de processador), o **Exynos USB Video** move o vídeo quase inteiro **dentro do silício dedicado** e multiplexa **LPCM Lossless puro** no mesmo túnel USB 2.0:
 
 ```text
 [CELULAR — Samsung Galaxy A55 (Exynos 1480 / Xclipse 530, Sem Root)]
-  1. Display 0 (SurfaceFlinger / OLED 1080x2340 @ 120Hz ou 16:9 1920x1080)
-       │  (Zero-Copy — nenhuma cópia de pixel na CPU)
-       ▼
-  2. Shizuku UserService (uid=2000) -> DisplayManager.createVirtualDisplay(mirror Display 0)
-       │  (Surface ligada diretamente à entrada do bloco de hardware)
-       ▼
-  3. Bloco de Silício Exynos MFC (`c2.exynos.hevc.encoder`)
-       • HEVC Main / High Tier Level 5.1 (até 120 Mbps VBR, teto QP I<=20 / P<=22)
+  1. Vídeo (Display 0 -> Exynos MFC HEVC Zero-Copy)
+       • Shizuku UserService (uid=2000) -> DisplayManager.createVirtualDisplay(mirror Display 0)
+       • c2.exynos.hevc.encoder: HEVC Main / High Tier 5.1 (até 120 Mbps VBR, QP I<=20 / P<=22)
        • Zero B-Frames (KEY_MAX_B_FRAMES=0, KEY_LATENCY=0, KEY_LOW_LATENCY=1)
-       │  (Callback libera o buffer do MediaCodec em < 0.1 ms — nunca trava o celular!)
        ▼
-  4. Fila Circular TX Assíncrona (UsbAoaTransport — 6 slots pré-alocados, zero GC)
-       • Empacota cabeçalho binário LE de 24 bytes ("EXDX" + seq + timestamp ns)
+  2. Áudio Studio Lossless (REMOTE_SUBMIX via uid=2000, opcional ao vivo: USB PC / Celular / BT)
+       • 48 kHz Estéreo 32-bit IEEE Float LPCM sem compressão (3,07 Mbps, 0,0 ms de codec)
+       • Blocos de 5 ms (240 frames) -> Pipe IPC -> fila TX dedicada sem GC
+       ▼
+  3. Fila Circular TX Assíncrona (UsbAoaTransport — 6 slots vídeo + 16 slots áudio, zero GC)
+       • Cabeçalho binário LE de 24 bytes ("EXDX" + tipo + seq + timestamp ns)
        • Guarda de pacote curto USB 2.0 (evita travar em múltiplos exatos de 512 bytes)
        ▼
-  5. Barramento USB 2.0 High-Speed (480 Mbps) — AOA 2.0 Raw Bulk (sem TCP/IP, sem adbd)
-       │
+  4. Barramento USB 2.0 High-Speed (480 Mbps) — AOA 2.0 Raw Bulk (sem TCP/IP, sem adbd)
        ▼
 [RECEPTOR — C11 Puro no PC (Linux AppImage / Windows 7+ .exe)]
-  6. Motor libusb Assíncrono (8 URBs de 64 KiB em voo simultâneo = 512 KiB)
-       • Reassembla pacotes "EXDX"; detecta lacuna de seq -> dispara IDR via Bulk OUT
+  5. Motor libusb Assíncrono (8 URBs de 64 KiB em voo simultâneo = 512 KiB)
+       • Demultiplexa vídeo (0x01/0x02) e áudio LPCM (0x05/0x03); pede IDR em lacunas de seq
        ▼
-  7. Decodificador Dedicado em Hardware (Decode-All / Present-Latest)
-       • Linux (ex.: AMD Vega 8 / VA-API): FFmpeg VA-API (LOW_DELAY, 1 thread HW)
-       • Windows 8/10/11:                  FFmpeg D3D11VA (mesmo ID3D11Device da renderização)
-       • Windows 7 SP1:                    FFmpeg DXVA2 -> fallback CPU AVX2/SSE4 slice-thread
-       • Todos os P-frames são decodificados em ordem (~1–2 ms) para manter referência
-         limpa, mas o slot de exibição tem profundidade 1 (Latest-Frame-Wins): quadros
-         atrasados são descartados antes de ir para a tela.
+  6. Vídeo (Decode-All / Present-Latest — profundidade 1)
+       • Linux:   FFmpeg VA-API -> DRM_PRIME -> EGLImageKHR -> GLES3 (VSync OFF, wakeup 0 ms)
+       • Windows: D3D11VA Zero-Copy -> fallback automático CPU multi-core + D3D9Ex / GDI
        ▼
-  8. Conversão de Cor NV12 (BT.709) -> RGB e Scanout Zero-Copy na GPU
-       • Linux:   VA-API -> DRM_PRIME -> EGLImageKHR -> Shader GLES3 (VSync OFF, wakeup 0 ms)
-       • Windows: D3D11VA -> ID3D11VideoContext::VideoProcessorBlt (sem precisar de d3dcompiler)
-                  ou D3D9Ex StretchRect (Win7 limpo) -> Present imediato (tearing/flip-discard)
+  7. Áudio Lossless (Sincronizado, teto de latência <= 40 ms)
+       • Linux:   SDL2 Audio (AUDIO_F32LSB / AUDIO_S16LSB direto no PipeWire/PulseAudio)
+       • Windows: WinMM waveOut (WAVE_FORMAT_EXTENSIBLE 32-bit Float -> fallback 16-bit PCM)
 
 [CANAL DE RETORNO HID HÍBRIDO — Receptor -> Celular]
-  • Gamepads (SDL2 / XInput) ──► AOA 2.0 Kernel HID (EP0 54–57) -> cria controle
-    real `uhid` no kernel Android (reconhecido nativamente por emuladores de Switch!)
+  • Gamepads (SDL2 / XInput) ──► AOA 2.0 Kernel HID (EP0 54–57) -> controle nativo `uhid`
   • Mouse e Teclado ──► USB Bulk OUT ("EXDX") -> Shizuku `InputManagerGlobal.injectInputEvent`
 ```
-
----
-
-## Como o Projeto Foi Construído (Processo de Engenharia)
-
-Este projeto nasceu para resolver uma limitação física de smartphones intermediários Samsung (como o **Galaxy A55**): eles têm GPU AMD RDNA (**Xclipse 530**) e bloco de vídeo **Exynos MFC** capazes de codificar **1080p/2340p a 120 FPS** em HEVC, mas possuem porta USB-C fisicamente limitada a **USB 2.0** (sem pinos SuperSpeed nem DP Alt Mode).
-
-Decisões técnicas e otimizações aplicadas ao longo do desenvolvimento (testadas ao vivo em um **Galaxy A55 SM-A556E rodando Android 17 / One UI 9.0** conectado a um **ThinkPad T14 Gen 2 AMD Ryzen 7 PRO 5850U / Vega 8 no CachyOS**):
-
-1. **Por que USB AOA 2.0 Raw Bulk em vez de ADB/scrcpy sobre TCP?**
-   - Elimina o daemon `adbd`, a pilha TCP/IP (Nagle, fragmentação, loopback) e permite que o próprio sistema operacional acorde o app automaticamente ao conectar o cabo, mantendo 0% de consumo em repouso.
-   - O teto prático do USB 2.0 (~35–40 MB/s ≈ 280–320 Mbps) comporta com folga vídeo HEVC em **100–120 Mbps**, preservando qualidade praticamente idêntica a HDMI.
-2. **Espelhamento Zero-Copy sem Root no Android 14–17:**
-   - Via Shizuku `UserService` (`uid=2000`) + `HiddenApiBypass`, chamamos o método estático oculto `DisplayManager.createVirtualDisplay(name, w, h, displayIdToMirror=0, surface)` (com fallback para `SurfaceControl`), conectando o `Display 0` direto na `Surface` do `MediaCodec` sem popup de gravação de tela (`MediaProjection`).
-3. **Eliminando travamentos no celular (TX Assíncrono):**
-   - Na primeira versão, escrever no `FileOutputStream` do USB acontecia *dentro* do callback do `MediaCodec` antes do `releaseOutputBuffer()`, o que podia travar o `SurfaceFlinger` durante picos do USB 2.0.
-   - Separamos o envio em uma **fila circular pré-alocada de 6 slots + thread dedicada `aoa-usb-tx`**; agora o callback libera o buffer do MFC em `< 0.1 ms` e a CPU total do codificador fica em **~0.4%** (100% no silício `samsung.hardware.media.c2@1.2-service`).
-4. **Eliminando artefatos de compressão (VBR 120 Mbps + Teto de QP):**
-   - `CBR` rígido a 120 FPS somado a `intra-refresh` gerava blocos/faixas em rolagem rápida e movimento intenso.
-   - Mudamos o padrão para **VBR até 120 Mbps** em **HEVC Main / High Tier Level 5.1**, removemos o intra-refresh contínuo e aplicamos teto de quantização **`KEY_VIDEO_QP_I_MAX=20` / `KEY_VIDEO_QP_P_MAX=22`** (validado ao vivo no Exynos 1480 MFC), reduzindo também o aquecimento e o tráfego em telas estáticas.
-5. **Modo 16:9 SmartView e Modo Desktop Custom (One UI nativo, sem DeX):**
-   - **16:9 SmartView (`1920x1080`):** aplica `IWindowManager.setForcedDisplaySize(0, 1080, 1920)` + trava paisagem mantendo o DPI nativo.
-   - **Modo Desktop Custom (`1920x1080 • 260 DPI One UI`):** além de travar em `1920x1080` horizontal, reduz o DPI para `260` (`sw665dp`, encolhendo ícones e ativando layouts de tablet nos apps), libera a rotação horizontal nativa do One UI Home (`sehome_portrait_mode_only=0`) e ativa janelas livres/flutuantes (`enable_freeform_support=1` + `multi_window_menu_in_full_screen=1`), restaurando tudo automaticamente ao desconectar.
-6. **Receptores em C11 Puro (Máxima Velocidade):**
-   - **Linux:** C11 + `libusb` assíncrono + FFmpeg VA-API + Zero-Copy EGL DMA-BUF + wakeup instantâneo por `SDL_PushEvent()` (sem loop de sleep), empacotado como **AppImage** portátil.
-   - **Windows 7 SP1 – Windows 11:** C11 puro cross-compilado com LLVM-MinGW (`-O3 -flto`, `_WIN32_WINNT=0x0601`) linkando **estaticamente** `libusb-1.0` e um FFmpeg mínimo apenas de HEVC (`D3D11VA` + `DXVA2` + `nasm` AVX2/SSE4), gerando um **único `.exe` de 2.2 MB sem nenhuma DLL externa**.
 
 ### Latência Esperada (Pipeline Ponta a Ponta)
 | Taxa de Atualização | Intervalo VSync | Latência Esperada |
@@ -111,37 +79,41 @@ Decisões técnicas e otimizações aplicadas ao longo do desenvolvimento (testa
 
 ```text
 Exynos-USB-Video/
+├── CHANGELOG.md                        # Histórico de versões (v0.1.0-beta -> v0.2.0)
 ├── android-daemon/                     # App Android leve em Kotlin + Shizuku (uid=2000)
 │   └── app/src/main/
-│       ├── AndroidManifest.xml         # Filtro USB_ACCESSORY_ATTACHED + ShizukuProvider
+│       ├── AndroidManifest.xml         # Filtro USB_ACCESSORY_ATTACHED + WAKE_LOCK + ShizukuProvider
 │       ├── aidl/.../IPrivilegedDisplayService.aidl
 │       └── java/com/nayrdev/exynosdisplay/
 │           ├── ExynosXclipseValidator.kt     # Gate estrito de SoC Exynos + GPU Xclipse
-│           ├── PrivilegedDisplayService.kt   # Mirror Display 0, 16:9 SmartView, InputManagerGlobal
+│           ├── PrivilegedDisplayService.kt   # Mirror Display 0, 16:9, Keep Awake, Audio Capture & Routing, HID
 │           ├── HevcLowLatencyEncoder.kt      # c2.exynos.hevc.encoder (VBR 120M, QP<=22, 0 B-frames)
-│           ├── UsbAoaTransport.kt            # TX assíncrono em fila circular + guarda 512B + RX HID
-│           ├── MirrorForegroundService.kt    # Orquestração, rotação dinâmica e restore seguro
+│           ├── UsbAoaTransport.kt            # TX assíncrono vídeo + áudio sem GC + guarda 512B + RX HID
+│           ├── MirrorForegroundService.kt    # Orquestração, seletor de áudio ao vivo, notificação e restore
 │           ├── ShizukuBridge.kt              # Binder IPC com espera sticky anti-race
 │           ├── BenchmarkOverlay.kt           # HUD de alta precisão para teste de latência em 240fps
 │           ├── UsbAttachActivity.kt          # Gatilho transparente de 0ms ao conectar USB
-│           ├── MainActivity.kt               # Painel de status, bitrate, VBR/CBR e toggle 16:9
-│           └── SelfTest.kt                   # Autoteste via ADB app_process
-├── linux-receiver/                     # Receptor em C11 para Linux Desktop (VA-API + EGL DMA-BUF)
+│           ├── MainActivity.kt               # Painel de status, saída de áudio (USB/Celular/BT), bitrate e 16:9
+│           └── SelfTest.kt                   # Autoteste ao vivo via ADB app_process (vídeo + áudio + rotas)
+├── linux-receiver/                     # Receptor em C11 para Linux Desktop (VA-API + EGL DMA-BUF + SDL2)
 │   ├── CMakeLists.txt                  # Build otimizado -O3 (-DTARGET_DESKTOP=ON)
-│   ├── include/protocol.h              # Protocolo binário "EXDX" (24 bytes LE)
+│   ├── include/protocol.h              # Protocolo binário "EXDX" (vídeo HEVC + áudio LPCM + HID)
 │   ├── udev/99-exynos-custom-dex.rules # Permissões USB sem root no Linux
-│   ├── scripts/
-│   │   └── build_appimage.sh           # Empacotador do AppImage x86_64
+│   ├── scripts/build_appimage.sh       # Empacotador do AppImage x86_64
 │   └── src/
 │       ├── main.c, aoa_handshake.c, usb_stream.c
 │       ├── decoder_vaapi.c             # Linux: VA-API + EGL DMA-BUF + GLES3
+│       ├── audio_linux.c               # Linux: SDL2 Audio 32-bit Float / 16-bit LPCM anti-drift
 │       └── input_forwarder.c           # Mouse/Teclado Bulk OUT + Gamepad AOA Kernel HID
 └── windows-receiver/                   # Receptor standalone em C11 para Windows 7 SP1 – Windows 11
     ├── build_windows.sh                # Cross-compile estático (-O3 -flto, 2.2 MB, 0 DLLs)
     ├── res/app.manifest & app.rc       # Manifesto Win7–Win11 + ícone embutido
     └── src/
-        ├── main_win.c, aoa_win.c, usb_stream_win.c
-        ├── decoder_win.c               # D3D11VA Zero-Copy VideoProcessorBlt + D3D9Ex/DXVA2 Win7
+        ├── main_win.c                  # Painel visual de status + assistente WinUSB/Zadig
+        ├── aoa_win.c                   # Handshake AOA + diagnóstico USB via Windows SetupAPI
+        ├── usb_stream_win.c            # Motor libusb assíncrono
+        ├── decoder_win.c               # D3D11VA -> CPU multi-core -> fallback automático D3D9Ex / GDI
+        ├── audio_win.c                 # WinMM waveOut 32-bit Float / 16-bit LPCM (Win7+)
         └── input_win.c                 # Win32 Mouse/KB + XInput (Win7+) -> AOA Kernel HID
 ```
 
@@ -156,7 +128,7 @@ Exynos-USB-Video/
 
 ### Parte 1 — Preparando o Celular (Uma Única Vez)
 
-1. **Baixe os arquivos da Release `v0.1.0-beta`** na aba **[Releases](https://github.com/nayrDEV/Exynos-USB-Video/releases)** (`ExynosXclipseDisplay-Android.apk` + o receptor do seu PC).
+1. **Baixe os arquivos da Release `v0.2.0`** na aba **[Releases](https://github.com/nayrDEV/Exynos-USB-Video/releases)** (`ExynosXclipseDisplay-Android.apk` + o receptor do seu PC).
 2. **Ative as Opções do Desenvolvedor no Samsung:**
    - Vá em **Configurações → Sobre o telefone → Informações do software** e toque **7 vezes** em **Número de compilação**.
 3. **Instale e inicie o Shizuku (sem root):**
@@ -166,15 +138,13 @@ Exynos-USB-Video/
    - Volte ao Shizuku e toque em **Iniciar**. *(Usar Depuração sem fio garante que o Shizuku continue rodando mesmo quando você desplugar/plugar o cabo USB.)*
 4. **Instale e autorize o `Exynos USB Video`:**
    - Instale o arquivo `ExynosXclipseDisplay-Android.apk`.
-   - Abra o app **Exynos Xclipse Display**:
+   - Abra o app **Exynos USB Video**:
      - Confirme que o card **HARDWARE GATE** mostra verde **`PASS`** (ex.: `Verified Samsung Exynos 1480 (Xclipse 530)`).
      - Toque em **1. Grant Shizuku Permission (uid=2000)** → **Permitir sempre**.
      - *(Opcional)* Toque em **2. Grant Overlay Permission** caso queira usar o HUD de teste de latência (240 fps).
-   - Escolha suas preferências no app (podem ser trocadas ao vivo durante o uso):
-     - **Display Mode:**
-       - `Native Orientation` (resolução nativa `1080x2340` do celular)
-       - `16:9 SmartView (1920x1080)` (tela cheia 16:9 sem tarjas pretas, DPI nativo)
-       - **`Custom Desktop (1920x1080 • 260 DPI One UI)`** (força a própria shell do One UI na horizontal, diminui ícones, ativa layout de tablet/desktop nos apps e libera janelas flutuantes — tudo restaurado automaticamente ao desconectar)
+   - Configure no app (tudo pode ser alterado **ao vivo** durante o uso):
+     - **Audio Output:** escolha entre **`USB (PC)`** (48 kHz Lossless no PC), **`Celular`** (alto-falante do telefone) ou **`Bluetooth`** (fone/caixa conectada) — também alternável direto pela notificação!
+     - **Display Mode:** `Native Orientation (1080x2340)` ou `16:9 SmartView (1920x1080)`.
      - **HEVC Bitrate:** `100 Mbps` ou `120 Mbps` (recomendado).
      - **Rate Control:** `VBR + QP Clamp` (padrão — imagem mais nítida e menor aquecimento).
 
@@ -192,27 +162,24 @@ Exynos-USB-Video/
    chmod +x ExynosXclipseReceiver-Linux-x86_64.AppImage
    ./ExynosXclipseReceiver-Linux-x86_64.AppImage
    ```
-   *(Você também pode apenas dar duplo clique no `.AppImage` pelo gerenciador de arquivos.)*
 3. **Conecte o cabo USB-C do celular no PC:**
-   - O receptor detecta o Samsung automaticamente, faz o handshake AOA 2.0 e a janela muda para **`USB AOA Connected`**.
-   - Na primeira conexão, o Android mostra o aviso *"Permitir que Exynos Xclipse Display acesse o acessório USB?"* → marque **Sempre abrir** e toque em **OK**.
-   - O espelhamento em até **120 Hz** aparece imediatamente na tela!
+   - Na primeira conexão, o Android mostra o aviso *"Permitir que Exynos USB Video acesse o acessório USB?"* → marque **Sempre abrir** e toque em **OK**.
+   - Vídeo (até **120 Hz**) + áudio **48 kHz Lossless** iniciam automaticamente!
 
 ---
 
 ### Parte 2B — Configurando o Receptor no Windows 7 SP1 / 8 / 10 / 11 (`.exe` Standalone)
 
-1. **Baixe `ExynosXclipseReceiver-Windows-x64.exe`** (executável único de **2,2 MB**, não precisa instalar nada nem extrair DLLs).
-   - *Apenas no Windows 7 SP1 limpo:* certifique-se de que o update **Universal CRT (KB2999226)** do Windows Update esteja instalado.
-2. **Driver WinUSB (uma única vez no Windows):**
-   - Conecte o celular no PC e abra o `ExynosXclipseReceiver-Windows-x64.exe`.
-   - Se a barra de título avisar para vincular o driver **WinUSB** (porque o Windows atribuiu o driver MTP padrão da Samsung):
-     1. Baixe e abra o **[Zadig](https://zadig.akeo.ie/)**.
-     2. No menu superior, ative **Options → List All Devices**.
-     3. Selecione seu aparelho Samsung (ou **Android Accessory Interface** `18D1:2D00` / `18D1:2D01`), escolha **WinUSB** na caixa à direita e clique em **Replace Driver / Install Driver**.
-     4. Reconecte o cabo USB.
-3. **Abra o `ExynosXclipseReceiver-Windows-x64.exe`** (duplo clique) e aceite o aviso de acessório USB no celular (marque **Sempre abrir** → **OK**).
-   - *Flags opcionais por terminal:* `--d3d9` (forçar Direct3D 9Ex em GPUs muito antigas), `--sw-decode` (forçar decodificação CPU AVX2/SSE4), `-f` (iniciar em tela cheia), `-v` (log detalhado), `--help`.
+1. **Baixe e abra `ExynosXclipseReceiver-Windows-x64.exe`** (executável único de **2,2 MB**, zero DLLs externas).
+   - *Apenas no Windows 7 SP1 limpo:* certifique-se de ter o update **Universal CRT (KB2999226)** do Windows Update.
+2. **Checagem automática de driver WinUSB / Zadig:**
+   - Plugue o celular com o receptor aberto.
+   - Se o Windows estiver usando o driver MTP da Samsung ou não tiver driver na interface Android Accessory (`18D1:2D00` / `2D01`), o próprio programa **avisa na tela qual `VID:PID` e driver estão errados** e oferece abrir o **[Zadig](https://zadig.akeo.ie/)** (ou pressione **`Z`** na janela):
+     1. No Zadig: **Options → List All Devices**.
+     2. Selecione o dispositivo indicado pela janela do receptor (`04E8:...` e, se o celular chavear para AOA sem driver, também `Android Accessory Interface` `18D1:2D00` / `2D01`).
+     3. Escolha **WinUSB** à direita e clique em **Replace Driver / Install Driver**.
+   - Assim que o WinUSB terminar, o receptor conecta sozinho e exibe vídeo + áudio!
+   - *Flags opcionais por terminal:* `--d3d9` (forçar D3D9Ex), `--sw-decode` (forçar CPU multi-core), `--no-driver-popup` (desativar popup do Zadig), `-f` (tela cheia), `-v` (log detalhado), `--help`.
 
 ---
 
@@ -225,8 +192,9 @@ Exynos-USB-Video/
 | `Ctrl Direito + R` | Forçar quadro-chave HEVC (IDR) imediato |
 | `Ctrl Direito + T` | Alternar clique do mouse entre ponteiro Mouse e Toque (Touchscreen) |
 | `Ctrl Direito + Q` | Desconectar e sair |
+| `Z` / `D` *(Windows, desconectado)* | Abrir download do Zadig (`zadig.akeo.ie`) / Gerenciador de Dispositivos |
 
-- **Janela fica em `"USB AOA Connected! Waiting for Galaxy A55 stream..."`:** verifique se o **Shizuku** está com status **Executando** no celular (se você iniciou o Shizuku via ADB USB em vez de Depuração sem fio, desconectar o cabo encerra o Shizuku) e se você tocou em **OK** na permissão de acessório USB.
+- **Janela fica em `"USB AOA Conectado! Aguardando stream..."`:** verifique se o **Shizuku** está rodando no celular (preferencialmente via Depuração sem fio) e se você tocou em **OK** na permissão de acessório USB.
 - **Gamepad / Emulador de Switch:** conecte qualquer controle Xbox/XInput (Windows) ou controle SDL2/USB/BT (Linux) no PC — ele é registrado automaticamente via **AOA 2.0 Kernel HID** como controle nativo no Android.
 
 ---

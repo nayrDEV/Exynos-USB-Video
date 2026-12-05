@@ -55,8 +55,9 @@ typedef enum {
     /* Phone -> Host (USB Bulk IN) */
     EXD_PKT_VIDEO_CONFIG   = 0x01, /* exd_video_config_t + optional HEVC VPS/SPS/PPS */
     EXD_PKT_VIDEO_FRAME    = 0x02, /* Raw HEVC Annex-B access unit (IDR or P-frame) */
-    EXD_PKT_AUDIO_FRAME    = 0x03, /* RESERVED for future PCM/Opus multiplexed audio */
+    EXD_PKT_AUDIO_FRAME    = 0x03, /* Raw uncompressed interleaved Stereo LPCM samples */
     EXD_PKT_HEARTBEAT_ACK  = 0x04, /* Echo of host heartbeat timestamp */
+    EXD_PKT_AUDIO_CONFIG   = 0x05, /* exd_audio_config_t (12 bytes) */
 
     /* Host -> Phone (USB Bulk OUT) */
     EXD_PKT_HID_MOUSE      = 0x10, /* exd_hid_mouse_t -> Shizuku injectInputEvent */
@@ -77,6 +78,11 @@ typedef enum {
 typedef enum {
     EXD_CODEC_HEVC         = 1u,
 } exd_codec_t;
+
+typedef enum {
+    EXD_AUDIO_FMT_S16LE    = 1u, /* 16-bit signed LE interleaved (1.54 Mbps @ 48kHz stereo) */
+    EXD_AUDIO_FMT_F32LE    = 2u, /* 32-bit IEEE float LE interleaved (3.07 Mbps @ 48kHz stereo) */
+} exd_audio_fmt_t;
 
 typedef enum {
     EXD_MOUSE_MOVE         = 0u,
@@ -118,8 +124,17 @@ typedef struct __attribute__((packed)) {
     uint16_t fps;            /* Native refresh rate (e.g. 120 or 60) */
     uint8_t  rotation;       /* Surface.ROTATION_* (0..3) */
     uint8_t  codec;          /* EXD_CODEC_HEVC */
-    uint32_t bitrate_bps;    /* Encoder CBR target bitrate */
+    uint32_t bitrate_bps;    /* Encoder CBR/VBR target bitrate */
 } exd_video_config_t;
+
+/* 12-byte lossless LPCM audio configuration header */
+typedef struct __attribute__((packed)) {
+    uint32_t sample_rate;    /* e.g. 48000 */
+    uint8_t  channels;       /* 2 = Stereo */
+    uint8_t  format;         /* exd_audio_fmt_t (1=S16LE, 2=F32LE) */
+    uint16_t frame_samples;  /* Samples per channel per packet (e.g. 240 = 5ms) */
+    uint32_t bitrate_bps;    /* Uncompressed LPCM bitrate (1536000 or 3072000) */
+} exd_audio_config_t;
 
 /* 20-byte mouse/touch packet */
 typedef struct __attribute__((packed)) {
@@ -155,6 +170,7 @@ typedef struct __attribute__((packed)) {
 
 _Static_assert(sizeof(exd_packet_header_t) == 24, "exd_packet_header_t must be 24 bytes");
 _Static_assert(sizeof(exd_video_config_t) == 16, "exd_video_config_t must be 16 bytes");
+_Static_assert(sizeof(exd_audio_config_t) == 12, "exd_audio_config_t must be 12 bytes");
 _Static_assert(sizeof(exd_hid_mouse_t) == 20, "exd_hid_mouse_t must be 20 bytes");
 _Static_assert(sizeof(exd_hid_key_t) == 12, "exd_hid_key_t must be 12 bytes");
 _Static_assert(sizeof(exd_aoa_gamepad_report_t) == 13, "exd_aoa_gamepad_report_t must be 13 bytes");

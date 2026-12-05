@@ -1,8 +1,182 @@
 #include "win_receiver.h"
 
+#include <setupapi.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <wctype.h>
+
+static bool is_libusb_compatible_service(const wchar_t *svc) {
+    if (!svc || !svc[0]) return false;
+    return _wcsicmp(svc, L"WinUSB") == 0 ||
+           _wcsicmp(svc, L"libusbK") == 0 ||
+           _wcsicmp(svc, L"libusb0") == 0;
+}
+
+static bool parse_hex4_after(const wchar_t *str, const wchar_t *tag, uint16_t *out_val) {
+    size_t tag_len = wcslen(tag);
+    for (const wchar_t *p = str; *p; p++) {
+        if (_wcsnicmp(p, tag, tag_len) == 0) {
+            const wchar_t *hex = p + tag_len;
+            uint16_t v = 0;
+            for (int i = 0; i < 4; i++) {
+                wchar_t c = hex[i];
+                uint16_t d;
+                if (c >= L'0' && c <= L'9') d = (uint16_t)(c - L'0');
+                else if (c >= L'a' && c <= L'f') d = (uint16_t)(c - L'a' + 10);
+                else if (c >= L'A' && c <= L'F') d = (uint16_t)(c - L'A' + 10);
+                else return false;
+                v = (uint16_t)((v << 4) | d);
+            }
+            *out_val = v;
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool contains_icase_w(const wchar_t *haystack, const wchar_t *needle) {
+    size_t nlen = wcslen(needle);
+    if (nlen == 0) return true;
+    for (const wchar_t *p = haystack; *p; p++) {
+        if (_wcsnicmp(p, needle, nlen) == 0) return true;
+    }
+    return false;
+}
+
+static void format_friendly_driver_w(const wchar_t *svc, wchar_t *out, size_t cap) {
+    if (!svc || !svc[0]) {
+        wcsncpy(out, L"(Nenhum driver instalado)", cap - 1);
+    } else if (_wcsicmp(svc, L"WUDFRd") == 0) {
+        wcsncpy(out, L"WUDFRd (MTP Samsung)", cap - 1);
+    } else if (_wcsicmp(svc, L"usbccgp") == 0) {
+        wcsncpy(out, L"usbccgp (USB Composite)", cap - 1);
+    } else if (_wcsicmp(svc, L"ssudmdm") == 0 || _wcsicmp(svc, L"dg_ssudbus") == 0 || _wcsicmp(svc, L"ssudbus") == 0) {
+        swprintf(out, cap, L"%ls (Samsung USB)", svc);
+    } else {
+        wcsncpy(out, svc, cap - 1);
+    }
+    out[cap - 1] = L'\0';
+}
+
+/*
+ * Inspects live Windows USB device tree via SetupAPI (Win7 SP1+ built-in) to detect
+ * Samsung (04E8) and Android AOA (18D1:2D00/2D01) devices and verify whether WinUSB
+ * (or libusbK / libusb0) is bound via Zadig.
+ */
+void win_usb_diagnose_driver(exd_win_usb_diag_t *out_diag) {
+    if (!out_diag) return;
+    memset(out_diag, 0, sizeof(*out_diag));
+    out_diag->state = WIN_USB_DIAG_NONE;
+
+    HDEVINFO devs = SetupDiGetClassDevsW(NULL, L"USB", NULL, DIGCF_ALLCLASSES | DIGCF_PRESENT);
+    if (devs == INVALID_HANDLE_VALUE) {
+        return;
+    }
+
+    bool found_aoa = false;
+    bool aoa_has_winusb = false;
+    exd_win_usb_diag_t aoa_bad;
+    memset(&aoa_bad, 0, sizeof(aoa_bad));
+
+    bool found_samsung = false;
+    bool samsung_has_winusb = false;
+    exd_win_usb_diag_t sam_bad;
+    memset(&sam_bad, 0, sizeof(sam_bad));
+
+    SP_DEVINFO_DATA dev_data;
+    dev_data.cbSize = sizeof(dev_data);
+
+    for (DWORD idx = 0; SetupDiEnumDeviceInfo(devs, idx, &dev_data); idx++) {
+        wchar_t hwid[512];
+        memset(hwid, 0, sizeof(hwid));
+        if (!SetupDiGetDeviceRegistryPropertyW(devs, &dev_data, SPDRP_HARDWAREID,
+                                               NULL, (PBYTE)hwid, sizeof(hwid) - sizeof(wchar_t), NULL)) {
+            continue;
+        }
+
+        uint16_t vid = 0, pid = 0;
+        if (!parse_hex4_after(hwid, L"VID_", &vid) || !parse_hex4_after(hwid, L"PID_", &pid)) {
+            continue;
+        }
+
+        bool is_aoa = (vid == EXD_USB_VID_GOOGLE && (pid == EXD_USB_PID_AOA || pid == EXD_USB_PID_AOA_ADB));
+        bool is_sam = (vid == EXD_USB_VID_SAMSUNG);
+        if (!is_aoa && !is_sam) continue;
+
+        wchar_t svc[128];
+        memset(svc, 0, sizeof(svc));
+        SetupDiGetDeviceRegistryPropertyW(devs, &dev_data, SPDRP_SERVICE,
+                                          NULL, (PBYTE)svc, sizeof(svc) - sizeof(wchar_t), NULL);
+
+        wchar_t desc[128];
+        memset(desc, 0, sizeof(desc));
+        if (!SetupDiGetDeviceRegistryPropertyW(devs, &dev_data, SPDRP_FRIENDLYNAME,
+                                               NULL, (PBYTE)desc, sizeof(desc) - sizeof(wchar_t), NULL) ||
+            !desc[0]) {
+            SetupDiGetDeviceRegistryPropertyW(devs, &dev_data, SPDRP_DEVICEDESC,
+                                              NULL, (PBYTE)desc, sizeof(desc) - sizeof(wchar_t), NULL);
+        }
+        if (!desc[0]) {
+            swprintf(desc, 128, is_aoa ? L"Android Accessory Interface" : L"Samsung Galaxy USB Device");
+        }
+
+        bool good = is_libusb_compatible_service(svc);
+        bool has_mi = contains_icase_w(hwid, L"&MI_");
+        bool is_mi00 = contains_icase_w(hwid, L"&MI_00");
+
+        if (is_aoa) {
+            found_aoa = true;
+            /* For 2D00 (single iface) or 2D01 MI_00 (Accessory iface), WinUSB/libusbK must be bound */
+            if (good && (!has_mi || is_mi00)) {
+                aoa_has_winusb = true;
+            } else if (!aoa_bad.vid || is_mi00 || !has_mi) {
+                aoa_bad.state = WIN_USB_DIAG_AOA_BAD_DRIVER;
+                aoa_bad.vid = vid;
+                aoa_bad.pid = pid;
+                wcsncpy(aoa_bad.device_name, desc, 127);
+                format_friendly_driver_w(svc, aoa_bad.driver_name, 64);
+                wcsncpy(aoa_bad.hw_id, hwid, 159);
+            }
+        } else if (is_sam) {
+            found_samsung = true;
+            if (good) {
+                samsung_has_winusb = true;
+            } else if (!sam_bad.vid || !has_mi) {
+                /* Prefer reporting the main composite/parent Samsung entry so Zadig instructions match */
+                sam_bad.state = WIN_USB_DIAG_SAMSUNG_BAD_DRIVER;
+                sam_bad.vid = vid;
+                sam_bad.pid = pid;
+                wcsncpy(sam_bad.device_name, desc, 127);
+                format_friendly_driver_w(svc, sam_bad.driver_name, 64);
+                wcsncpy(sam_bad.hw_id, hwid, 159);
+            }
+        }
+    }
+
+    SetupDiDestroyDeviceInfoList(devs);
+
+    if (found_aoa) {
+        if (aoa_has_winusb) {
+            out_diag->state = WIN_USB_DIAG_READY;
+            out_diag->vid = EXD_USB_VID_GOOGLE;
+            out_diag->pid = EXD_USB_PID_AOA;
+            wcsncpy(out_diag->device_name, L"Android Accessory Interface", 127);
+            wcsncpy(out_diag->driver_name, L"WinUSB", 63);
+        } else {
+            *out_diag = aoa_bad;
+        }
+    } else if (found_samsung) {
+        if (samsung_has_winusb) {
+            out_diag->state = WIN_USB_DIAG_READY;
+            out_diag->vid = EXD_USB_VID_SAMSUNG;
+            wcsncpy(out_diag->device_name, L"Samsung Galaxy (WinUSB OK)", 127);
+            wcsncpy(out_diag->driver_name, L"WinUSB", 63);
+        } else {
+            *out_diag = sam_bad;
+        }
+    }
+}
 
 /*
  * Identical 13-byte Android Generic.kl HID Gamepad Report Descriptor as Linux receiver
@@ -221,10 +395,15 @@ int aoa_open_or_switch(libusb_context *ctx,
                        exd_aoa_device_t *out_dev) {
     int rc = find_and_claim_existing_aoa(ctx, verbose, out_dev);
     if (rc == 0) return 0;
+    /* Preserve WinUSB driver errors if phone is ALREADY in AOA mode without WinUSB bound! */
+    if (rc == LIBUSB_ERROR_NOT_SUPPORTED || rc == LIBUSB_ERROR_ACCESS) {
+        return rc;
+    }
 
     rc = switch_samsung_to_aoa(ctx, description, verbose);
     if (rc != 0) return rc;
 
+    int last_aoa_err = LIBUSB_ERROR_TIMEOUT;
     for (int attempt = 0; attempt < 60; attempt++) {
         Sleep(100);
         rc = find_and_claim_existing_aoa(ctx, verbose, out_dev);
@@ -232,8 +411,15 @@ int aoa_open_or_switch(libusb_context *ctx,
             Sleep(150);
             return 0;
         }
+        if (rc == LIBUSB_ERROR_NOT_SUPPORTED || rc == LIBUSB_ERROR_ACCESS) {
+            last_aoa_err = rc;
+            /* After 1.5s of steady NOT_SUPPORTED, Windows has finished enumerating AOA without WinUSB */
+            if (attempt >= 15) {
+                return rc;
+            }
+        }
     }
-    return LIBUSB_ERROR_TIMEOUT;
+    return last_aoa_err;
 }
 
 void aoa_close(exd_aoa_device_t *dev) {

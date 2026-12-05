@@ -36,6 +36,7 @@ x86_64-w64-mingw32-gcc \
     "$SCRIPT_DIR/src/aoa_win.c" \
     "$SCRIPT_DIR/src/usb_stream_win.c" \
     "$SCRIPT_DIR/src/decoder_win.c" \
+    "$SCRIPT_DIR/src/audio_win.c" \
     "$SCRIPT_DIR/src/input_win.c" \
     "$BUILD_DIR/app_res.o" \
     "$PREFIX/lib/libavcodec.a" \
@@ -45,7 +46,7 @@ x86_64-w64-mingw32-gcc \
     -Wl,--major-os-version=6 -Wl,--minor-os-version=1 \
     -Wl,--major-subsystem-version=6 -Wl,--minor-subsystem-version=1 \
     -static \
-    -luser32 -lgdi32 -lwinmm -lole32 -luuid -lsetupapi -ladvapi32 -lbcrypt -lkernel32 \
+    -luser32 -lgdi32 -lshell32 -lwinmm -lole32 -luuid -lsetupapi -ladvapi32 -lbcrypt -lkernel32 \
     -o "$OUT_EXE"
 
 x86_64-w64-mingw32-strip -s "$OUT_EXE"

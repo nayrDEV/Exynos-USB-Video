@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
-  <assemblyIdentity version="1.0.0.0" processorArchitecture="amd64"
+  <assemblyIdentity version="0.2.0.0" processorArchitecture="amd64"
                     name="nayrdev.ExynosXclipseReceiver" type="win32"/>
   <description>Exynos Xclipse USB 2.0 Ultra-Low Latency Display Receiver</description>
   <compatibility xmlns="urn:schemas-microsoft-com:compatibility.v1">
