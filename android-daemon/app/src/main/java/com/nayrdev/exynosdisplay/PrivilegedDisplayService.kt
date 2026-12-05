@@ -160,6 +160,7 @@ class PrivilegedDisplayService : IPrivilegedDisplayService.Stub {
     private var savedKeyboardDex: String? = null
     private var savedTouchKeyboard: String? = null
     private var savedShowImeWithHardKb: String? = null
+    private var savedDexOnExternalDisplay: String? = null
     private var cachedShellContext: Context? = null
     private var cachedMediaStrategy: Any? = null
 
@@ -500,6 +501,7 @@ class PrivilegedDisplayService : IPrivilegedDisplayService.Stub {
             savedKeyboardDex = readSetting("global", "keyboard_dex")
             savedTouchKeyboard = readSetting("global", "touch_keyboard")
             savedShowImeWithHardKb = readSetting("secure", "show_ime_with_hard_keyboard")
+            savedDexOnExternalDisplay = readSetting("system", "dex_on_external_display")
         }
         runShellCmd("settings", "put", "global", "force_desktop_mode_on_external_displays", "1")
         runShellCmd("settings", "put", "global", "enable_freeform_support", "1")
@@ -507,12 +509,16 @@ class PrivilegedDisplayService : IPrivilegedDisplayService.Stub {
         runShellCmd("settings", "put", "global", "force_resizable_activities", "1")
         // Full desktop window header bar (minimize / maximize / close) on One UI & AOSP
         runShellCmd("settings", "put", "global", "freeform_caption_type", "1")
+        // Enable Samsung Desktop Mode on external displays (unlocks SBrowser desktop multi-tab bar & desktop app layouts)
+        runShellCmd("settings", "put", "system", "dex_on_external_display", "1")
+        // Force ALL windows (including non-resizable apps) into multi-window / Desktop Mode
+        runShellCmd("wm", "set-multi-window-config", "--supportsNonResizable", "1", "--respectsActivityMinWidthHeight", "-1")
         // Suppress on-screen virtual keyboard while using PC/BT keyboard on Desktop
         runShellCmd("settings", "put", "global", "keyboard_dex", "0")
         runShellCmd("settings", "put", "global", "touch_keyboard", "0")
         runShellCmd("settings", "put", "secure", "show_ime_with_hard_keyboard", "0")
         isAospDesktopActive = true
-        Log.i(TAG, "AOSP Desktop + No-Soft-Keyboard flags ENABLED (originals saved for auto-restore)")
+        Log.i(TAG, "AOSP Desktop + All-Windows Freeform + No-Soft-Keyboard flags ENABLED (originals saved for auto-restore)")
     }
 
     private fun restoreAospDesktopSettingsLocked() {
@@ -526,6 +532,8 @@ class PrivilegedDisplayService : IPrivilegedDisplayService.Stub {
         restoreSetting("global", "keyboard_dex", savedKeyboardDex)
         restoreSetting("global", "touch_keyboard", savedTouchKeyboard)
         restoreSetting("secure", "show_ime_with_hard_keyboard", savedShowImeWithHardKb)
+        restoreSetting("system", "dex_on_external_display", savedDexOnExternalDisplay)
+        runShellCmd("wm", "reset-multi-window-config")
         savedOverlayDisplayDevices = null
         savedForceDesktopExternal = null
         savedEnableFreeform = null
@@ -535,8 +543,9 @@ class PrivilegedDisplayService : IPrivilegedDisplayService.Stub {
         savedKeyboardDex = null
         savedTouchKeyboard = null
         savedShowImeWithHardKb = null
+        savedDexOnExternalDisplay = null
         isAospDesktopActive = false
-        Log.i(TAG, "AOSP Desktop + Overlay + IME flags RESTORED to original OS values")
+        Log.i(TAG, "AOSP Desktop + Overlay + Multi-Window + IME flags RESTORED to original OS values")
     }
 
     private fun findOverlayDisplayId(): Int {
@@ -583,12 +592,17 @@ class PrivilegedDisplayService : IPrivilegedDisplayService.Stub {
     }
 
     /**
-     * Primary Google AOSP / One UI 9 Desktop Mode path:
-     * Uses Android's TYPE_OVERLAY secondary display (`overlay_display_devices`), which is the
-     * ONLY zero-root display type where `IWindowManager.isEligibleForDesktopMode() == true`,
-     * enabling full WMShell Desktop Windowing (`desktopExternalDisplayIds`, `Task name=Desk`,
-     * top window caption bar with minimize/maximize/close, and open apps in `DexTaskbarWindow`).
-     * Then mirrors that overlay display zero-copy at 120 Hz onto the Exynos MFC HEVC Surface.
+     * Primary Google AOSP / Samsung One UI Desktop Mode path (v0.4.1):
+     * Uses Android's `overlay_display_devices` with `,external` (`Display.TYPE_EXTERNAL`), which
+     * marks the display with `FLAG_EXTERNAL_DEX_HOSTING` & `isEligibleForDesktopMode() == true`,
+     * enabling full Desktop Windowing (`desktopExternalDisplayIds`, `Task name=Desk`,
+     * `DefaultTaskDisplayArea mode=FREEFORM`, top window caption bar with minimize/maximize/close,
+     * open apps in `DexTaskbarWindow`, and desktop-aware app layouts such as Samsung Internet's
+     * multi-tab `TabBarLayout`). Combined with `dex_on_external_display=1` and
+     * `wm set-multi-window-config --supportsNonResizable 1`, every window (including non-resizable
+     * apps) opens in Desktop Mode whenever available.
+     * Note: On Samsung One UI 9, `Display.TYPE_EXTERNAL` triggers `DisplayModeDirector`
+     * `PRIORITY_LOW_POWER_MODE_MODES` (60 Hz physical pacing on Display 0) while active.
      */
     private fun createOverlayDesktopAndMirrorLocked(
         encoderSurface: Surface,
@@ -597,10 +611,10 @@ class PrivilegedDisplayService : IPrivilegedDisplayService.Stub {
         densityDpi: Int,
         targetHz: Int
     ): Pair<Int, VirtualDisplay>? {
-        // Use TYPE_OVERLAY (NOT `,external`): on Samsung One UI 9, `,external` triggers
-        // DisplayModeDirector PRIORITY_LOW_POWER_MODE_MODES capping the entire phone to 60 Hz!
-        // `disable_window_interaction` adds FLAG_NOT_TOUCHABLE so Display 0 preview never blocks app menu taps.
-        val spec = "${width}x${height}/${densityDpi},disable_window_interaction"
+        // Use `,external` (Display.TYPE_EXTERNAL) + `disable_window_interaction` so Android & Samsung apps
+        // (such as Samsung Internet multi-tab bar & all Desktop-aware layouts) activate full Desktop Mode,
+        // while keeping the Display 0 preview surface non-touchable (`FLAG_NOT_TOUCHABLE`).
+        val spec = "${width}x${height}/${densityDpi},external,disable_window_interaction"
         val rc = runShellCmd("settings", "put", "global", "overlay_display_devices", spec)
         if (rc != 0) {
             Log.w(TAG, "Failed setting overlay_display_devices=$spec (rc=$rc)")
@@ -628,6 +642,8 @@ class PrivilegedDisplayService : IPrivilegedDisplayService.Stub {
         try { Thread.sleep(150L) } catch (_: InterruptedException) {}
 
         applyHideSoftKeyboardPolicy(ovId)
+        // Force display default windowing mode to FREEFORM (5) so every window opens in Desktop Mode
+        applyFreeformWindowingMode(ovId)
         runShellCmd("wm", "set-ignore-orientation-request", "-d", ovId.toString(), "true")
 
         // Pass explicit targetHz (e.g. 120 or 60) so exynos-aosp-mirror strictly obeys fixed FPS lock
@@ -1149,8 +1165,7 @@ class PrivilegedDisplayService : IPrivilegedDisplayService.Stub {
         }
     }
 
-    private fun configureFallbackVirtualDesktopDisplay(vdId: Int) {
-        applyHideSoftKeyboardPolicy(vdId)
+    private fun applyFreeformWindowingMode(displayId: Int) {
         var freeformApplied = false
         val iwm = resolveIWindowManager()
         if (iwm != null) {
@@ -1159,7 +1174,7 @@ class PrivilegedDisplayService : IPrivilegedDisplayService.Stub {
                     "setWindowingMode",
                     Int::class.javaPrimitiveType,
                     Int::class.javaPrimitiveType
-                ).invoke(iwm, vdId, WINDOWING_MODE_FREEFORM)
+                ).invoke(iwm, displayId, WINDOWING_MODE_FREEFORM)
                 freeformApplied = true
             } catch (_: Throwable) {
                 try {
@@ -1167,21 +1182,25 @@ class PrivilegedDisplayService : IPrivilegedDisplayService.Stub {
                         "setDisplayWindowingMode",
                         Int::class.javaPrimitiveType,
                         Int::class.javaPrimitiveType
-                    ).invoke(iwm, vdId, WINDOWING_MODE_FREEFORM)
+                    ).invoke(iwm, displayId, WINDOWING_MODE_FREEFORM)
                     freeformApplied = true
                 } catch (t: Throwable) {
-                    Log.w(TAG, "IWindowManager windowingMode($vdId, FREEFORM) fallback -> wm: ${t.cause?.message ?: t.message}")
+                    Log.w(TAG, "IWindowManager windowingMode($displayId, FREEFORM) fallback -> wm: ${t.cause?.message ?: t.message}")
                 }
             }
         }
-
         if (!freeformApplied) {
             val wmRc = runShellCmd(
-                "wm", "set-display-windowing-mode", "-d", vdId.toString(),
+                "wm", "set-display-windowing-mode", "-d", displayId.toString(),
                 WINDOWING_MODE_FREEFORM.toString()
             )
-            Log.i(TAG, "wm set-display-windowing-mode -d $vdId freeform -> rc=$wmRc")
+            Log.i(TAG, "wm set-display-windowing-mode -d $displayId $WINDOWING_MODE_FREEFORM -> rc=$wmRc")
         }
+    }
+
+    private fun configureFallbackVirtualDesktopDisplay(vdId: Int) {
+        applyHideSoftKeyboardPolicy(vdId)
+        applyFreeformWindowingMode(vdId)
         runShellCmd("wm", "set-ignore-orientation-request", "-d", vdId.toString(), "true")
     }
 

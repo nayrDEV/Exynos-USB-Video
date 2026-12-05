@@ -1,13 +1,15 @@
-# Exynos USB Video (`v0.4.0`)
+# Exynos USB Video (`v0.4.1`)
 
-Espelhamento de vídeo **ultra-low latency** + **Modo Desktop AOSP nativo (`1920×1080 @ 120 Hz`)** + **áudio Studio Lossless** via **USB 2.0 (480 Mbps)** criado exclusivamente para smartphones **Samsung Galaxy com SoC Exynos e GPU AMD RDNA Xclipse** (ex.: **Galaxy A55 / Exynos 1480 / Xclipse 530**, **A56 / Exynos 1580 / Xclipse 540**) que não possuem saída de vídeo USB-C (DisplayPort Alt Mode / USB 3.x) nem Samsung DeX nativo.
+Espelhamento de vídeo **ultra-low latency** + **Modo Desktop AOSP / Samsung completo (`1920×1080`, todas as janelas em Desktop Mode)** + **áudio Studio Lossless** via **USB 2.0 (480 Mbps)** criado exclusivamente para smartphones **Samsung Galaxy com SoC Exynos e GPU AMD RDNA Xclipse** (ex.: **Galaxy A55 / Exynos 1480 / Xclipse 530**, **A56 / Exynos 1580 / Xclipse 540**) que não possuem saída de vídeo USB-C (DisplayPort Alt Mode / USB 3.x) nem Samsung DeX nativo.
 
-> **Novidades da versão `v0.4.0` (ver [CHANGELOG.md](CHANGELOG.md)):**
+> **Novidades da versão `v0.4.1` (ver [CHANGELOG.md](CHANGELOG.md)):**
+> - **Modo Desktop completo em TODAS as janelas (incluindo múltiplas abas no Samsung Internet):** display secundário configurado como `Display.TYPE_EXTERNAL` (`,external`) + `dex_on_external_display=1` + `DefaultTaskDisplayArea` em `FREEFORM (5)` + `wm set-multi-window-config --supportsNonResizable 1 --respectsActivityMinWidthHeight -1` (tudo 100% restaurado ao parar). Libera `TabBarLayout` de múltiplas abas no **Samsung Internet (`SBrowser`)**, layouts desktop de navegadores/apps e janelas redimensionáveis até em apps não-redimensionáveis. *(Nota One UI 9: `TYPE_EXTERNAL` ativa o limite de 60 Hz do `DisplayModeDirector` da Samsung; para 120 Hz em emuladores, use `16:9 Full` + `⚡ Modo Performance`.)*
+>
+> **Destaques mantidos da `v0.4.0`:**
 > - **Latência de Host no Linux derrubada de `5,10 ms` para `0,44 ms` (`swap 0,12 ms` — 34× mais rápido!):** cache persistente de `VASurfaceID → EGLImageKHR` DMA-BUF, protocolo Wayland **`wp_tearing_control_v1` (ASYNC)** nativo para KWin/Sway/Hyprland e eliminação de `glClear()` redundante em tela cheia.
 > - **Windows 7 SP1–11 Ultra-Low-Latency (`D3D11 → D3D9Ex → GDI`):** `SetMaximumFrameLatency(1)` em D3D11/D3D9Ex, `IDXGISwapChain2` waitable em Win10/11, cache de `ID3D11VideoProcessorInputView` e telemetria `Host (dec / swap | USB RTT)` na barra de título.
-> - **Transporte USB AOA 2.0 Direct-Syscall (`DirectByteBuffer` + `Os.write`) + Pool Zero-Alloc no PC:** elimina o fatiamento de `8 KiB` e cópias JNI do `FileOutputStream` no Android, alinha ao `BULK_BUFFER_SIZE = 16 KiB` do kernel, adiciona ring pool `AVBufferRef` zero-alloc, detector `exd_hevc_has_vps()`, fast-path single-URB `12 × 32 KiB` e tuning hardware Exynos MFC (`disable-dfr=1`, `ref-pframes=1`, `weighted-prediction=0` → **`119,9 FPS | 0,07 Mbps`**).
+> - **Transporte USB AOA 2.0 Direct-Syscall (`DirectByteBuffer` + `Os.write`) + Pool Zero-Alloc no PC:** elimina o fatiamento de `8 KiB` e cópias JNI do `FileOutputStream` no Android, alinha ao `BULK_BUFFER_SIZE = 16 KiB` do kernel, adiciona ring pool `AVBufferRef` zero-alloc, detector `exd_hevc_has_vps()`, fast-path single-URB `12 × 32 KiB` e tuning hardware Exynos MFC (`disable-dfr=1`, `ref-pframes=1`, `weighted-prediction=0`).
 > - **Alívio real para Emuladores + Fim do overhead de Mouse/Touch via PC:** removido encaminhamento de mouse/touch pelo PC (0 polling, 0 Binder IPC no Android; mouses/controles Bluetooth/USB conectados ao celular seguem com roteamento nativo), áudio USB com **silence-skip (`0` pacotes no silêncio)** e troca automática para **`16-bit LPCM` (`1,54 Mbps`)** no **`⚡ Modo Performance`** (mantendo **`1080p HEVC 120 Mbps`** e **`32-bit Float`** no modo normal).
-> - **Modo Desktop AOSP do Google nativo (`1920×1080 @ 200 DPI @ 120 Hz`, zero root)** + trava rígida **`120 Hz / 60 Hz Fixo`** + **Economia Adaptativa OFF** + **Zero Root (apenas Shizuku `uid=2000`)**.
 
 ---
 

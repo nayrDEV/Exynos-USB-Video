@@ -2,6 +2,20 @@
 
 Todas as mudanças notáveis deste projeto são documentadas neste arquivo.
 
+## [v0.4.1] — 2026-12-05
+
+### Modo Desktop Completo em Todas as Janelas (`Display.TYPE_EXTERNAL` + Freeform + Não-Redimensionáveis)
+- **Abas múltiplas de Desktop restauradas no Samsung Internet (`SBrowser`) e apps desktop-aware (`PrivilegedDisplayService.kt`):**
+  - Alterado o display secundário do Modo Desktop AOSP para **`overlay_display_devices = "<W>x<H>/<DPI>,external,disable_window_interaction"`** (`Display.TYPE_EXTERNAL` + `FLAG_EXTERNAL_DEX_HOSTING`), em conjunto com **`settings put system dex_on_external_display 1`** (salvo e restaurado automaticamente ao parar).
+  - Verificado ao vivo no Galaxy A55 (One UI 9 / Android 17): `com.sec.android.app.sbrowser` infla imediatamente a barra nativa de múltiplas abas (`com.sec.android.app.sbrowser.tab_bar.ui.TabBarLayout` / `app:id/toolbar_tab_bar`) e o escalonamento desktop (`160 dpi` / `sw1010dp w1920dp`).
+- **Todas as janelas forçadas em Modo Desktop / Freeform (quando disponível):**
+  - Aplicado **`wm set-multi-window-config --supportsNonResizable 1 --respectsActivityMinWidthHeight -1`** (com restauração automática via `wm reset-multi-window-config` ao encerrar) + **`applyFreeformWindowingMode(displayId)`** (`IWindowManager.setWindowingMode` / `wm set-display-windowing-mode -d <id> 5`), garantindo `DefaultTaskDisplayArea mode=FREEFORM`, `Task(Desk) mode=FREEFORM` e janelas desktop até em apps marcados como não-redimensionáveis.
+- **Nota técnica de hardware (Samsung One UI 9):**
+  - Quando qualquer display `Display.TYPE_EXTERNAL` (`,external`) está ativo, o `DisplayModeDirector` da Samsung emite globalmente `PRIORITY_LOW_POWER_MODE_MODES (0..60 Hz)` no Display 0, limitando o VSync efetivo do modo **Desktop AOSP** a **`~60 FPS`** no One UI 9. Para jogar emuladores em **`120 Hz` travados**, use o modo **`16:9 Full` (SmartView) + `⚡ Modo Performance`** (que não cria `TYPE_EXTERNAL`).
+- **Versionamento Android:** `versionCode = 5`, `versionName = "0.4.1"`. *(Os receptores Linux AppImage e Windows `.exe` seguem com todas as otimizações `v0.4.0` intactas.)*
+
+---
+
 ## [v0.4.0] — 2026-12-05
 
 ### Ultra-Baixa Latência no Linux & Windows (`Host 5,10 ms → 0,44 ms` medido!)
