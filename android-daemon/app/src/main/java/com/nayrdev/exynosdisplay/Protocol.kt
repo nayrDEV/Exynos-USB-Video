@@ -10,6 +10,7 @@ object Protocol {
     const val MAGIC: Int = 0x58445845 // "EXDX" in LE
     const val VERSION: Byte = 1
     const val HEADER_SIZE: Int = 24
+    const val SEQ_OFFSET: Int = 8
     const val VIDEO_CONFIG_SIZE: Int = 16
     const val AUDIO_CONFIG_SIZE: Int = 12
     const val HID_MOUSE_SIZE: Int = 20
@@ -32,6 +33,11 @@ object Protocol {
     const val AUDIO_ROUTE_USB_PC: Int = 0
     const val AUDIO_ROUTE_PHONE: Int = 1
     const val AUDIO_ROUTE_BLUETOOTH: Int = 2
+
+    // User-selectable Display Modes inside app
+    const val DISPLAY_MODE_NATIVE: Int = 0
+    const val DISPLAY_MODE_16X9: Int = 1
+    const val DISPLAY_MODE_AOSP_DESKTOP: Int = 2
 
     // Host -> Phone (USB Bulk OUT)
     const val PKT_HID_MOUSE: Byte = 0x10
@@ -86,6 +92,18 @@ object Protocol {
         bb.putInt(seq)
         bb.putInt(payloadLen)
         bb.putLong(timestampNs)
+    }
+
+    /**
+     * Patches the 32-bit LE sequence field in-place without allocating a ByteBuffer.
+     * Used exclusively by UsbAoaTransport's single writer thread so wire seq is strictly monotonic.
+     */
+    fun patchSeq(dst: ByteArray, seq: Int, offset: Int = 0) {
+        val p = offset + SEQ_OFFSET
+        dst[p] = (seq and 0xFF).toByte()
+        dst[p + 1] = ((seq ushr 8) and 0xFF).toByte()
+        dst[p + 2] = ((seq ushr 16) and 0xFF).toByte()
+        dst[p + 3] = ((seq ushr 24) and 0xFF).toByte()
     }
 
     fun buildVideoConfigPayload(

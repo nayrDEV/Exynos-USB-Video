@@ -1,15 +1,14 @@
-# Exynos USB Video (`v0.2.0`)
+# Exynos USB Video (`v0.3.0`)
 
-Espelhamento de vídeo **ultra-low latency** + **áudio Studio Lossless** via **USB 2.0 (480 Mbps)** criado exclusivamente para smartphones **Samsung Galaxy com SoC Exynos e GPU AMD RDNA Xclipse** (ex.: **Galaxy A55 / Exynos 1480 / Xclipse 530**, **A56 / Exynos 1580 / Xclipse 540**) que não possuem saída de vídeo USB-C (DisplayPort Alt Mode / USB 3.x) nem Samsung DeX nativo.
+Espelhamento de vídeo **ultra-low latency** + **Modo Desktop AOSP nativo (`1920×1080 @ 120 Hz`)** + **áudio Studio Lossless** via **USB 2.0 (480 Mbps)** criado exclusivamente para smartphones **Samsung Galaxy com SoC Exynos e GPU AMD RDNA Xclipse** (ex.: **Galaxy A55 / Exynos 1480 / Xclipse 530**, **A56 / Exynos 1580 / Xclipse 540**) que não possuem saída de vídeo USB-C (DisplayPort Alt Mode / USB 3.x) nem Samsung DeX nativo.
 
-> **Novidades da versão `v0.2.0` (ver [CHANGELOG.md](CHANGELOG.md)):**
-> - **Áudio Studio Lossless via USB 2.0 (sem compressão, 0,0 ms de latência de codec):** captura **48 kHz Estéreo 32-bit IEEE Float LPCM (3,07 Mbps)** direto do sistema via Shizuku (`REMOTE_SUBMIX`, fallback 16-bit 1,54 Mbps), reproduzido em C11 no Linux (SDL2 Audio) e Windows 7+ (WinMM `waveOut`).
-> - **Seletor de Saída de Áudio no próprio app:** troque ao vivo (sem piscar o vídeo) entre **USB (PC)**, **Celular (Alto-falante)** e **Bluetooth** direto no app ou pela notificação.
-> - **Tela sempre acesa automática:** impede a tela do celular de apagar enquanto espelha e restaura seu tempo de tela original ao desconectar.
-> - **Windows 7 SP1 – 11 com diagnóstico WinUSB/Zadig integrado + suporte garantido a PCs/GPUs antigas** (ex.: Dell OptiPlex 390 / Core i5-2400 + Radeon HD 5450): checagem via Windows SetupAPI na tela, atalhos `[Z]` (Zadig) e `[D]` (Gerenciador de Dispositivos), decodificação CPU multi-core automática e fallback `D3D11 → D3D9Ex → GDI`.
-> - **Atualmente precisa de um PC** rodando o receptor (**Linux AppImage** ou **Windows 7+ `.exe`**).
-> - **Zero Root no Android** — usa apenas **Shizuku (`uid=2000`)**.
-> - **Verificação estrita de hardware:** o app valida na inicialização tanto o SoC Samsung Exynos (`Build.SOC_MODEL` / `s5e*`) quanto o renderizador EGL contendo `"Xclipse"`, recusando aparelhos incompatíveis de forma limpa.
+> **Novidades da versão `v0.3.0` (ver [CHANGELOG.md](CHANGELOG.md)):**
+> - **Modo Desktop AOSP do Google nativo completo (`1920×1080 @ 200 DPI @ 120 Hz`, zero root):** janelas desktop reais com barra superior (`minimizar / maximizar / fechar`), aplicativos abertos na barra de tarefas, zero teclado na tela (IME oculto), botão **`✕ Fechar`** flutuante para fechar o menu `|||` (Recents) com qualquer mouse, **mini-janela `Sobreposição` 100% oculta na tela do celular**, celular travado no menu do app e roteamento automático de mouses Bluetooth/USB externos.
+> - **Trava rígida `120 Hz Fixo` / `60 Hz Fixo` + Economia Adaptativa OFF automática + Pacer de FPS constante:** nunca mais cai para `60 Hz` ou `2 FPS` no desktop, com restauração automática de todas as chaves do sistema ao desconectar.
+> - **`⚡ Modo Performance (Emulador)` (1 toque ao vivo):** desliga o pacer de FPS (a GPU Xclipse 530 só compõe frames reais de emuladores como `Xenolith`, `ARMSX2`, `ARMSX3` e `Lime3DS`), apaga a tela AMOLED do celular (0% burn-in e menos calor) e zera o uso de CPU/GPU da interface do app (`0,0%` no `MainActivity`).
+> - **Bitrate padrão `120 Mbps` VBR + baixa latência:** fila TX ultra-curta (`4` slots) sem espiral de IDR, áudio `48 kHz 32-bit Float LPCM` em chunks de `10 ms` (metade das syscalls), mouse PC a **`500 Hz` (`2 ms`)** e barra de título Linux com telemetria **`Host (dec / swap | USB RTT)`**.
+> - **Receptores C11 puros:** **Linux AppImage (`VA-API + EGL DMA-BUF`)** e **Windows 7 SP1–11 `.exe`** standalone com diagnóstico WinUSB/Zadig e cascata `D3D11 → D3D9Ex → GDI` para GPUs antigas.
+> - **Zero Root no Android** — usa apenas **Shizuku (`uid=2000`)** com verificação estrita de hardware Exynos + Xclipse.
 
 ---
 

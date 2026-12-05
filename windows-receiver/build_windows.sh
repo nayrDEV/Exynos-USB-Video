@@ -31,6 +31,7 @@ x86_64-w64-mingw32-gcc \
     -std=c11 -O3 -flto -Wall -Wextra \
     -D_WIN32_WINNT=0x0601 -DWINVER=0x0601 \
     -I"$SCRIPT_DIR/include" \
+    -I"$REPO_ROOT/common" \
     -I"$PREFIX/include" \
     "$SCRIPT_DIR/src/main_win.c" \
     "$SCRIPT_DIR/src/aoa_win.c" \

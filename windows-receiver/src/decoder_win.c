@@ -30,7 +30,7 @@
 #define D3DFMT_NV12 ((D3DFORMAT)MAKEFOURCC('N','V','1','2'))
 #endif
 
-#define WIN_PKT_QUEUE_CAP 32
+#define WIN_PKT_QUEUE_CAP 8
 
 typedef HRESULT (WINAPI *PFN_D3D11CreateDevice)(
     IDXGIAdapter*, D3D_DRIVER_TYPE, HMODULE, UINT,
@@ -86,7 +86,6 @@ struct exd_win_decoder {
     UINT                         vp_out_w;
     UINT                         vp_out_h;
     bool                         allow_tearing;
-    bool                         flip_model;
 
     /* Direct3D 9Ex / D3D9 fallback (100% built into clean Windows 7 SP1 + Radeon HD 5450 + Wine) */
     IDirect3D9Ex       *d3d9_ex;
@@ -142,8 +141,7 @@ struct exd_win_decoder {
     exd_viewport_t     viewport;
     exd_stats_t        stats;
     char               audio_label[32];
-    uint64_t           fps_window_start_ns;
-    uint64_t           fps_window_frames;
+    exd_fps_meter_t    fps_meter;
     uint64_t           last_title_update_ns;
 };
 
@@ -378,11 +376,8 @@ static bool init_d3d11_backend(exd_win_decoder_t *dec) {
     sc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
     sc.Flags = dec->allow_tearing ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0;
     hr = IDXGIFactory_CreateSwapChain(factory, (IUnknown *)dec->d3d11_dev, &sc, &dec->swap_chain);
-    if (SUCCEEDED(hr)) {
-        dec->flip_model = true;
-    } else {
+    if (FAILED(hr)) {
         dec->allow_tearing = false;
-        dec->flip_model = false;
         sc.BufferCount = 1;
         sc.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
         sc.Flags = 0;
@@ -1021,6 +1016,7 @@ static DWORD WINAPI decode_thread_fn(LPVOID arg) {
             dec->stats.width = item.vcfg.width;
             dec->stats.height = item.vcfg.height;
             dec->stats.source_fps = item.vcfg.fps;
+            exd_fps_meter_reset(&dec->fps_meter);
             LeaveCriticalSection(&dec->stats_cs);
             continue;
         }
@@ -1131,7 +1127,7 @@ exd_win_decoder_t *win_decoder_create(HWND hwnd, const exd_win_config_t *cfg) {
     }
 
     snprintf(dec->audio_label, sizeof(dec->audio_label), "Standby");
-    dec->fps_window_start_ns = exd_now_ns();
+    exd_fps_meter_reset(&dec->fps_meter);
     dec->thread_running = true;
     dec->decode_thread = CreateThread(NULL, 0, decode_thread_fn, dec, 0, NULL);
     return dec;
@@ -1174,6 +1170,20 @@ void win_decoder_on_resize(exd_win_decoder_t *dec, int width, int height) {
     dec->resize_pending = true;
 }
 
+static void win_enqueue_pkt_locked(exd_win_decoder_t *dec, const win_pkt_t *item) {
+    EnterCriticalSection(&dec->q_cs);
+    if (dec->q_count == WIN_PKT_QUEUE_CAP) {
+        free(dec->q_ring[dec->q_head].data);
+        dec->q_head = (dec->q_head + 1) % WIN_PKT_QUEUE_CAP;
+        dec->q_count--;
+    }
+    dec->q_ring[dec->q_tail] = *item;
+    dec->q_tail = (dec->q_tail + 1) % WIN_PKT_QUEUE_CAP;
+    dec->q_count++;
+    WakeConditionVariable(&dec->q_cv);
+    LeaveCriticalSection(&dec->q_cs);
+}
+
 int win_decoder_configure(exd_win_decoder_t *dec,
                           const exd_video_config_t *vcfg,
                           const uint8_t *csd,
@@ -1185,22 +1195,13 @@ int win_decoder_configure(exd_win_decoder_t *dec,
         if (!copy) return -1;
         memcpy(copy, csd, csd_len);
     }
-    EnterCriticalSection(&dec->q_cs);
-    if (dec->q_count == WIN_PKT_QUEUE_CAP) {
-        free(dec->q_ring[dec->q_head].data);
-        dec->q_head = (dec->q_head + 1) % WIN_PKT_QUEUE_CAP;
-        dec->q_count--;
-    }
-    win_pkt_t *slot = &dec->q_ring[dec->q_tail];
-    memset(slot, 0, sizeof(*slot));
-    slot->is_reconfig = true;
-    slot->vcfg = *vcfg;
-    slot->data = copy;
-    slot->len = csd_len;
-    dec->q_tail = (dec->q_tail + 1) % WIN_PKT_QUEUE_CAP;
-    dec->q_count++;
-    WakeConditionVariable(&dec->q_cv);
-    LeaveCriticalSection(&dec->q_cs);
+    win_pkt_t item;
+    memset(&item, 0, sizeof(item));
+    item.is_reconfig = true;
+    item.vcfg = *vcfg;
+    item.data = copy;
+    item.len = csd_len;
+    win_enqueue_pkt_locked(dec, &item);
     return 0;
 }
 
@@ -1219,23 +1220,14 @@ int win_decoder_submit_packet(exd_win_decoder_t *dec,
     dec->stats.frames_received++;
     LeaveCriticalSection(&dec->stats_cs);
 
-    EnterCriticalSection(&dec->q_cs);
-    if (dec->q_count == WIN_PKT_QUEUE_CAP) {
-        free(dec->q_ring[dec->q_head].data);
-        dec->q_head = (dec->q_head + 1) % WIN_PKT_QUEUE_CAP;
-        dec->q_count--;
-    }
-    win_pkt_t *slot = &dec->q_ring[dec->q_tail];
-    memset(slot, 0, sizeof(*slot));
-    slot->data = copy;
-    slot->len = len;
-    slot->phone_ts_ns = phone_ts_ns;
-    slot->host_rx_ns = host_rx_ns;
-    slot->flags = flags;
-    dec->q_tail = (dec->q_tail + 1) % WIN_PKT_QUEUE_CAP;
-    dec->q_count++;
-    WakeConditionVariable(&dec->q_cv);
-    LeaveCriticalSection(&dec->q_cs);
+    win_pkt_t item;
+    memset(&item, 0, sizeof(item));
+    item.data = copy;
+    item.len = len;
+    item.phone_ts_ns = phone_ts_ns;
+    item.host_rx_ns = host_rx_ns;
+    item.flags = flags;
+    win_enqueue_pkt_locked(dec, &item);
     return 0;
 }
 
@@ -1300,14 +1292,8 @@ int win_decoder_present_latest(exd_win_decoder_t *dec) {
     dec->stats.frames_presented++;
     dec->stats.avg_rx_to_present_ms = (dec->stats.avg_rx_to_present_ms == 0.0)
         ? rx_to_present : (dec->stats.avg_rx_to_present_ms * 0.9 + rx_to_present * 0.1);
-    dec->fps_window_frames++;
-    uint64_t dt = present_ns - dec->fps_window_start_ns;
-    if (dt >= 1000000000ULL) {
-        dec->stats.fps = (double)dec->fps_window_frames * 1e9 / (double)dt;
-        dec->fps_window_frames = 0;
-        dec->fps_window_start_ns = present_ns;
-    }
-    bool update_title = (present_ns - dec->last_title_update_ns >= 500000000ULL);
+    dec->stats.fps = exd_fps_meter_tick(&dec->fps_meter, present_ns);
+    bool update_title = (present_ns - dec->last_title_update_ns >= EXD_TITLE_INTERVAL_NS);
     if (update_title) dec->last_title_update_ns = present_ns;
     exd_stats_t snap = dec->stats;
     char aud_snap[32];
@@ -1338,6 +1324,8 @@ void win_decoder_reset_session(exd_win_decoder_t *dec) {
     LeaveCriticalSection(&dec->slot_cs);
     EnterCriticalSection(&dec->stats_cs);
     snprintf(dec->audio_label, sizeof(dec->audio_label), "Standby");
+    exd_fps_meter_reset(&dec->fps_meter);
+    dec->stats.fps = 0.0;
     LeaveCriticalSection(&dec->stats_cs);
     InvalidateRect(dec->hwnd, NULL, FALSE);
 }

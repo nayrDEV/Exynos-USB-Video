@@ -21,23 +21,18 @@ class UsbAttachActivity : Activity() {
         private const val TAG = "UsbAttachActivity"
     }
 
-    @Suppress("DEPRECATION")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
         val gate = ExynosXclipseValidator.validate()
         if (!gate.isSupported) {
             Log.e(TAG, "Hardware gate rejected USB attach: ${gate.reason}")
-            Toast.makeText(this, "Exynos Xclipse Display: ${gate.reason}", Toast.LENGTH_LONG).show()
+            Toast.makeText(this, "Exynos USB Video: ${gate.reason}", Toast.LENGTH_LONG).show()
             finish()
             return
         }
 
-        val accessory: UsbAccessory? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            intent?.getParcelableExtra(UsbManager.EXTRA_ACCESSORY, UsbAccessory::class.java)
-        } else {
-            intent?.getParcelableExtra(UsbManager.EXTRA_ACCESSORY)
-        }
+        val accessory = intent.getUsbAccessoryExtra()
 
         if (accessory != null) {
             Log.i(TAG, "AOA 2.0 accessory attached: ${accessory.manufacturer} / ${accessory.model}")

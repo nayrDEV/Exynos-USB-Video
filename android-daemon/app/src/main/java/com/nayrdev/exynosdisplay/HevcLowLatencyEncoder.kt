@@ -4,7 +4,6 @@ import android.media.MediaCodec
 import android.media.MediaCodecInfo
 import android.media.MediaCodecList
 import android.media.MediaFormat
-import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.HandlerThread
@@ -42,7 +41,7 @@ class HevcLowLatencyEncoder(
         private const val TAG = "ExynosHevcEnc"
         private const val MIME_HEVC = MediaFormat.MIMETYPE_VIDEO_HEVC
         private const val PREFERRED_EXYNOS_CODEC = "c2.exynos.hevc.encoder"
-        const val DEFAULT_BITRATE_BPS = 100_000_000 // 100 Mbps VBR (configurable up to 120 Mbps)
+        const val DEFAULT_BITRATE_BPS = 120_000_000 // Default 120 Mbps VBR (configurable 60..120 Mbps)
     }
 
     private var codec: MediaCodec? = null
@@ -50,7 +49,6 @@ class HevcLowLatencyEncoder(
     private val running = AtomicBoolean(false)
 
     val framesEncoded = AtomicLong(0L)
-    val bytesEncoded = AtomicLong(0L)
 
     var selectedCodecName: String = PREFERRED_EXYNOS_CODEC
         private set
@@ -85,7 +83,7 @@ class HevcLowLatencyEncoder(
         val mc = MediaCodec.createByCodecName(selectedCodecName)
         configureWithFallback(mc, encodedWidth, encodedHeight, clampedFps, clampedBitrate)
 
-        val thread = HandlerThread("exynos-mfc-enc", Process.THREAD_PRIORITY_URGENT_DISPLAY)
+        val thread = HandlerThread("exynos-mfc-enc", Process.THREAD_PRIORITY_MORE_FAVORABLE)
         thread.start()
         callbackThread = thread
 
@@ -128,7 +126,6 @@ class HevcLowLatencyEncoder(
                             onEncodedFrame(outBuf, info.offset, info.size, isKey, captureTsNs)
                             codec.releaseOutputBuffer(index, false)
                             framesEncoded.incrementAndGet()
-                            bytesEncoded.addAndGet(info.size.toLong())
                         }
                     } else {
                         codec.releaseOutputBuffer(index, false)
@@ -189,6 +186,7 @@ class HevcLowLatencyEncoder(
             setInteger(MediaFormat.KEY_BIT_RATE, bitrate)
             setInteger(MediaFormat.KEY_BITRATE_MODE, rcMode)
             setInteger(MediaFormat.KEY_FRAME_RATE, fps)
+            // Match MFC operating rate to target fps (avoids unnecessary 240Hz thermal/TDP draw during emulators)
             setInteger(MediaFormat.KEY_OPERATING_RATE, fps)
             // Long GOP (5s): USB 2.0 Bulk is lossless and receiver triggers instant IDR on any gap
             setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 5)
@@ -199,8 +197,8 @@ class HevcLowLatencyEncoder(
             setInteger(MediaFormat.KEY_PRIORITY, 0)
             setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
 
-            // Gentle static-frame repeat (500ms) avoids wasting MFC/USB cycles when screen is idle
-            setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 500_000L)
+            // Safety fallback repeat (100 ms); primary exact 120/60 Hz CFR pacing is driven by SurfaceControl pacer
+            setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 100_000L)
             setInteger("prepend-sps-pps-to-idr-frames", 1)
 
             if (enableHighTierProfile) {
@@ -209,7 +207,7 @@ class HevcLowLatencyEncoder(
                 setInteger(MediaFormat.KEY_LEVEL, MediaCodecInfo.CodecProfileLevel.HEVCHighTierLevel51)
             }
 
-            if (enableQpClamp && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            if (enableQpClamp) {
                 // Clamp max QP so MFC never degrades to blocky compression during fast motion/scrolling
                 setInteger(MediaFormat.KEY_VIDEO_QP_I_MIN, 10)
                 setInteger(MediaFormat.KEY_VIDEO_QP_I_MAX, 20)

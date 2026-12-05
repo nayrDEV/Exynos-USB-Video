@@ -13,7 +13,7 @@ OUT_APPIMAGE="$DIST_DIR/ExynosXclipseReceiver-x86_64.AppImage"
 mkdir -p "$DIST_DIR"
 
 echo "==> Configuring & building exynos-xclipse-receiver (Desktop VA-API + EGL DMA-BUF)..."
-cmake -S "$RECEIVER_DIR" -B "$BUILD_DIR" -G Ninja -DTARGET_DESKTOP=ON -DCMAKE_BUILD_TYPE=Release
+cmake -S "$RECEIVER_DIR" -B "$BUILD_DIR" -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build "$BUILD_DIR"
 
 echo "==> Assembling AppDir..."

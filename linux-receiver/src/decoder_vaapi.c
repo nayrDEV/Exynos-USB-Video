@@ -25,7 +25,7 @@
 #include <libavutil/imgutils.h>
 #include <libavutil/pixdesc.h>
 
-#define PKT_QUEUE_CAP 32
+#define PKT_QUEUE_CAP 8
 
 typedef struct {
     uint8_t *data;
@@ -88,16 +88,13 @@ struct exd_decoder {
     /* Strict depth-1 latest decoded frame slot (Decode thread -> Main thread) */
     pthread_mutex_t slot_mtx;
     AVFrame        *latest_frame;
-    uint64_t        latest_phone_ts_ns;
     uint64_t        latest_host_rx_ns;
-    double          latest_decode_ms;
     bool            has_new_frame;
 
     /* Telemetry (protected by stats_mtx) */
     pthread_mutex_t stats_mtx;
     exd_stats_t     stats;
-    uint64_t        fps_window_start_ns;
-    uint64_t        fps_window_frames;
+    exd_fps_meter_t fps_meter;
     uint64_t        last_title_update_ns;
 };
 
@@ -352,9 +349,7 @@ static int open_ffmpeg_decoder(exd_decoder_t *dec) {
 
 static void publish_latest_frame(exd_decoder_t *dec,
                                  AVFrame *frame,
-                                 uint64_t phone_ts_ns,
-                                 uint64_t host_rx_ns,
-                                 double decode_ms) {
+                                 uint64_t host_rx_ns) {
     pthread_mutex_lock(&dec->slot_mtx);
     if (dec->has_new_frame && dec->latest_frame) {
         /* Latest-Frame-Wins: supersede unpresented frame immediately without corrupting DPB */
@@ -364,9 +359,7 @@ static void publish_latest_frame(exd_decoder_t *dec,
         pthread_mutex_unlock(&dec->stats_mtx);
     }
     dec->latest_frame = frame;
-    dec->latest_phone_ts_ns = phone_ts_ns;
     dec->latest_host_rx_ns = host_rx_ns;
-    dec->latest_decode_ms = decode_ms;
     dec->has_new_frame = true;
     pthread_mutex_unlock(&dec->slot_mtx);
 
@@ -420,6 +413,7 @@ static void *decode_worker_main(void *arg) {
             dec->stats.width = item.vcfg.width;
             dec->stats.height = item.vcfg.height;
             dec->stats.source_fps = item.vcfg.fps;
+            exd_fps_meter_reset(&dec->fps_meter);
             pthread_mutex_unlock(&dec->stats_mtx);
 
             fprintf(stderr, "[DEC] Native mirror stream configured: %ux%u @ %uHz (rot=%u, %.1f Mbps)\n",
@@ -475,7 +469,7 @@ static void *decode_worker_main(void *arg) {
                         }
                         pthread_mutex_unlock(&dec->stats_mtx);
 
-                        publish_latest_frame(dec, frame, item.phone_ts_ns, item.host_rx_ns, dec_ms);
+                        publish_latest_frame(dec, frame, item.host_rx_ns);
                     } else {
                         av_frame_free(&frame);
                         break;
@@ -812,7 +806,7 @@ exd_decoder_t *decoder_create(const exd_config_t *cfg) {
     }
 
     dec->window = SDL_CreateWindow(
-        "Exynos Xclipse Display — Waiting for Galaxy A55 (USB AOA 2.0)...",
+        "Exynos USB Video — Waiting for Samsung Galaxy (Exynos Xclipse)...",
         SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
         1280, 720,
         win_flags
@@ -855,7 +849,7 @@ exd_decoder_t *decoder_create(const exd_config_t *cfg) {
     pthread_mutex_init(&dec->slot_mtx, NULL);
     pthread_mutex_init(&dec->stats_mtx, NULL);
 
-    dec->fps_window_start_ns = exd_now_ns();
+    exd_fps_meter_reset(&dec->fps_meter);
     dec->thread_running = true;
     if (pthread_create(&dec->decode_thread, NULL, decode_worker_main, dec) != 0) {
         fprintf(stderr, "[DEC] Failed to start decode worker thread\n");
@@ -913,6 +907,21 @@ void decoder_destroy(exd_decoder_t *dec) {
     free(dec);
 }
 
+static void enqueue_pkt_locked(exd_decoder_t *dec, const queued_pkt_t *item) {
+    pthread_mutex_lock(&dec->q_mtx);
+    if (dec->q_count == PKT_QUEUE_CAP) {
+        /* Extreme overload guard: drop oldest queued packet */
+        free(dec->q_ring[dec->q_head].data);
+        dec->q_head = (dec->q_head + 1) % PKT_QUEUE_CAP;
+        dec->q_count--;
+    }
+    dec->q_ring[dec->q_tail] = *item;
+    dec->q_tail = (dec->q_tail + 1) % PKT_QUEUE_CAP;
+    dec->q_count++;
+    pthread_cond_signal(&dec->q_cond);
+    pthread_mutex_unlock(&dec->q_mtx);
+}
+
 int decoder_configure(exd_decoder_t *dec,
                       const exd_video_config_t *vcfg,
                       const uint8_t *csd,
@@ -928,22 +937,13 @@ int decoder_configure(exd_decoder_t *dec,
         memcpy(copy, csd, csd_len);
     }
 
-    pthread_mutex_lock(&dec->q_mtx);
-    if (dec->q_count == PKT_QUEUE_CAP) {
-        free(dec->q_ring[dec->q_head].data);
-        dec->q_head = (dec->q_head + 1) % PKT_QUEUE_CAP;
-        dec->q_count--;
-    }
-    queued_pkt_t *slot = &dec->q_ring[dec->q_tail];
-    memset(slot, 0, sizeof(*slot));
-    slot->is_reconfig = true;
-    slot->vcfg = *vcfg;
-    slot->data = copy;
-    slot->len = csd_len;
-    dec->q_tail = (dec->q_tail + 1) % PKT_QUEUE_CAP;
-    dec->q_count++;
-    pthread_cond_signal(&dec->q_cond);
-    pthread_mutex_unlock(&dec->q_mtx);
+    queued_pkt_t item;
+    memset(&item, 0, sizeof(item));
+    item.is_reconfig = true;
+    item.vcfg = *vcfg;
+    item.data = copy;
+    item.len = csd_len;
+    enqueue_pkt_locked(dec, &item);
     return 0;
 }
 
@@ -967,24 +967,14 @@ int decoder_submit_packet(exd_decoder_t *dec,
     dec->stats.frames_received++;
     pthread_mutex_unlock(&dec->stats_mtx);
 
-    pthread_mutex_lock(&dec->q_mtx);
-    if (dec->q_count == PKT_QUEUE_CAP) {
-        /* Extreme overload guard: drop oldest queued packet */
-        free(dec->q_ring[dec->q_head].data);
-        dec->q_head = (dec->q_head + 1) % PKT_QUEUE_CAP;
-        dec->q_count--;
-    }
-    queued_pkt_t *slot = &dec->q_ring[dec->q_tail];
-    memset(slot, 0, sizeof(*slot));
-    slot->data = copy;
-    slot->len = len;
-    slot->phone_ts_ns = phone_ts_ns;
-    slot->host_rx_ns = host_rx_ns;
-    slot->flags = flags;
-    dec->q_tail = (dec->q_tail + 1) % PKT_QUEUE_CAP;
-    dec->q_count++;
-    pthread_cond_signal(&dec->q_cond);
-    pthread_mutex_unlock(&dec->q_mtx);
+    queued_pkt_t item;
+    memset(&item, 0, sizeof(item));
+    item.data = copy;
+    item.len = len;
+    item.phone_ts_ns = phone_ts_ns;
+    item.host_rx_ns = host_rx_ns;
+    item.flags = flags;
+    enqueue_pkt_locked(dec, &item);
     return 0;
 }
 
@@ -1009,6 +999,7 @@ int decoder_present_latest(exd_decoder_t *dec) {
         return 0;
     }
 
+    uint64_t render_start_ns = exd_now_ns();
     int draw_w = 0, draw_h = 0;
     int win_w = 0, win_h = 0;
     SDL_GL_GetDrawableSize(dec->window, &draw_w, &draw_h);
@@ -1026,10 +1017,11 @@ int decoder_present_latest(exd_decoder_t *dec) {
         render_sw_nv12(dec, frame);
     }
 
-    glFlush();
+    /* eglSwapBuffers flushes implicitly; skip redundant glFlush() to avoid extra radeonsi sync */
     SDL_GL_SwapWindow(dec->window);
     uint64_t present_ns = exd_now_ns();
     double rx_to_present_ms = (double)(present_ns - host_rx_ns) / 1e6;
+    double swap_ms = (double)(present_ns - render_start_ns) / 1e6;
 
     av_frame_free(&frame);
 
@@ -1039,14 +1031,11 @@ int decoder_present_latest(exd_decoder_t *dec) {
     dec->stats.avg_rx_to_present_ms = (dec->stats.avg_rx_to_present_ms == 0.0)
         ? rx_to_present_ms
         : (dec->stats.avg_rx_to_present_ms * 0.9 + rx_to_present_ms * 0.1);
-    dec->fps_window_frames++;
-    uint64_t dt_ns = present_ns - dec->fps_window_start_ns;
-    if (dt_ns >= 1000000000ULL) {
-        dec->stats.fps = (double)dec->fps_window_frames * 1e9 / (double)dt_ns;
-        dec->fps_window_frames = 0;
-        dec->fps_window_start_ns = present_ns;
-    }
-    bool update_title = (present_ns - dec->last_title_update_ns >= 500000000ULL);
+    dec->stats.avg_swap_ms = (dec->stats.avg_swap_ms == 0.0)
+        ? swap_ms
+        : (dec->stats.avg_swap_ms * 0.9 + swap_ms * 0.1);
+    dec->stats.fps = exd_fps_meter_tick(&dec->fps_meter, present_ns);
+    bool update_title = (present_ns - dec->last_title_update_ns >= EXD_TITLE_INTERVAL_NS);
     if (update_title) {
         dec->last_title_update_ns = present_ns;
     }
@@ -1055,13 +1044,24 @@ int decoder_present_latest(exd_decoder_t *dec) {
 
     if (update_title) {
         char title[256];
-        snprintf(title, sizeof(title),
-                 "Exynos Xclipse Mirror | %ux%u | %.1f FPS | %s%s | Host %.2f ms (dec %.2f ms) | skip %llu",
-                 snap.width, snap.height, snap.fps,
-                 snap.using_hw_decode ? "VA-API" : "CPU",
-                 snap.using_zero_copy ? "+DMA-BUF" : "",
-                 snap.avg_rx_to_present_ms, snap.avg_decode_ms,
-                 (unsigned long long)snap.frames_superseded);
+        if (snap.avg_usb_rtt_ms > 0.0) {
+            snprintf(title, sizeof(title),
+                     "Exynos USB Video | %ux%u | %.1f FPS | %s%s | Host %.2f ms (dec %.2f / swap %.2f | USB %.2f ms) | skip %llu",
+                     snap.width, snap.height, snap.fps,
+                     snap.using_hw_decode ? "VA-API" : "CPU",
+                     snap.using_zero_copy ? "+DMA-BUF" : "",
+                     snap.avg_rx_to_present_ms, snap.avg_decode_ms, snap.avg_swap_ms,
+                     snap.avg_usb_rtt_ms,
+                     (unsigned long long)snap.frames_superseded);
+        } else {
+            snprintf(title, sizeof(title),
+                     "Exynos USB Video | %ux%u | %.1f FPS | %s%s | Host %.2f ms (dec %.2f / swap %.2f) | skip %llu",
+                     snap.width, snap.height, snap.fps,
+                     snap.using_hw_decode ? "VA-API" : "CPU",
+                     snap.using_zero_copy ? "+DMA-BUF" : "",
+                     snap.avg_rx_to_present_ms, snap.avg_decode_ms, snap.avg_swap_ms,
+                     (unsigned long long)snap.frames_superseded);
+        }
         SDL_SetWindowTitle(dec->window, title);
     }
 
@@ -1080,6 +1080,7 @@ void decoder_toggle_fullscreen(exd_decoder_t *dec) {
     dec->is_fullscreen = !dec->is_fullscreen;
     SDL_SetWindowFullscreen(dec->window,
                             dec->is_fullscreen ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0);
+    SDL_GL_SetSwapInterval(dec->cfg.vsync ? 1 : 0);
 }
 
 void decoder_get_viewport(exd_decoder_t *dec, exd_viewport_t *vp) {
@@ -1096,10 +1097,12 @@ void decoder_get_stats(exd_decoder_t *dec, exd_stats_t *stats) {
     pthread_mutex_unlock(&dec->stats_mtx);
 }
 
-void decoder_note_seq_gap(exd_decoder_t *dec) {
-    if (!dec) return;
+void decoder_note_usb_rtt(exd_decoder_t *dec, double rtt_ms) {
+    if (!dec || rtt_ms <= 0.0 || rtt_ms > 5000.0) return;
     pthread_mutex_lock(&dec->stats_mtx);
-    dec->stats.usb_seq_gaps++;
+    dec->stats.avg_usb_rtt_ms = (dec->stats.avg_usb_rtt_ms == 0.0)
+        ? rtt_ms
+        : (dec->stats.avg_usb_rtt_ms * 0.7 + rtt_ms * 0.3);
     pthread_mutex_unlock(&dec->stats_mtx);
 }
 

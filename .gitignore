@@ -18,3 +18,8 @@ release-bundle/
 *.iml
 .DS_Store
 *.swp
+
+# Local secrets (NEVER commit)
+.github-token
+.env
+.env.*

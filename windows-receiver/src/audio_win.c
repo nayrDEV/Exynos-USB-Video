@@ -6,8 +6,8 @@
 #include <stdlib.h>
 #include <string.h>
 
-/* 8 pre-prepared 5ms slots = hard 40ms ceiling (zero latency drift) */
-#define WIN_AUDIO_SLOTS      8
+/* 14 pre-prepared 5ms slots = 70ms anti-crackle ceiling (absorbs 120 Mbps IDR bursts) */
+#define WIN_AUDIO_SLOTS      14
 #define WIN_AUDIO_SLOT_BYTES 8192
 
 /* KSDATAFORMAT_SUBTYPE_IEEE_FLOAT: {00000003-0000-0010-8000-00aa00389b71} */

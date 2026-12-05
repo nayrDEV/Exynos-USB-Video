@@ -2,6 +2,40 @@
 
 Todas as mudanças notáveis deste projeto são documentadas neste arquivo.
 
+## [v0.3.0] — 2026-12-05
+
+### Adicionado
+- **Modo Desktop AOSP do Google nativo completo (`1920×1080 @ 200 DPI`, zero root):**
+  - Ativa o ambiente **Desktop Windowing / One UI 9** completo (`desktopExternalDisplayIds`, criação automática de `Task name=Desk`, barra de título superior com minimizar/maximizar/fechar via `freeform_caption_type=1` e apps abertos na barra de tarefas `DexTaskbarWindow`), espelhado em zero-copy a até **`120 Hz`** diretamente para o encoder HEVC MFC (`exynos-aosp-mirror`).
+  - **Mini-janela `Sobreposição` 100% oculta na tela do celular:** combina flag `disable_window_interaction` (`FLAG_NOT_TOUCHABLE`) com uma camada nativa `SurfaceControl` (`exynos-overlay-cover`, `z=300000 > 291000`, sem canal de toque) cobrindo a faixa superior do Display 0 enquanto o menu do app fica logo abaixo — zero mini-janela visível mesmo com a tela acesa.
+  - **Trava do celular no menu do aplicativo (`Display 0`):** modo imersivo no `MainActivity`, bloqueio do botão Voltar (`OnBackInvokedCallback` Android 13–17 + `onBackPressed`) e retorno automático ao `Display 0` sem afetar os apps abertos no monitor Desktop.
+  - **Fechamento instantâneo do menu das 3 listras verticais (`|||`, `RecentsActivity`) sem ANR:** resolvido via `IActivityTaskManager.removeTask()` (`<1 ms`) em 3 camadas — botão flutuante **`✕ Fechar`** (`DesktopRecentsCloseOverlay`) direto no monitor Desktop (funciona com mouse Bluetooth, hub USB ou PC), atalhos no input do PC (`ESC`/`BACK`/`HOME`/`Win`/botão direito/clique externo) e botão no app do celular.
+  - **Teclado virtual na tela (IME) 100% suprimido no Desktop:** `IWindowManager.setDisplayImePolicy(HIDE)` + desativação temporária de `show_ime_with_hard_keyboard`, `keyboard_dex` e `touch_keyboard` (tudo restaurado automaticamente ao parar).
+  - **Roteamento automático de mouses Bluetooth/USB conectados ao celular:** associa mouses externos ao display Desktop via `InputManagerGlobal.addUniqueIdAssociationByDescriptor()` + detecção hot-plug (`exynos-input-watch`) e restaura para o Display 0 ao encerrar.
+- **Trava rígida de taxa de atualização (`120 Hz Fixo` / `60 Hz Fixo`) + Economia Adaptativa OFF automática:**
+  - Elimina quedas de `120 ↔ 60 Hz` da Samsung durante uso de mouse ou jogos: desliga automaticamente a economia adaptativa (`cmd power set-adaptive-power-saver-enabled false`), aplica tokens de hardware `IDisplayManager.acquireRefreshRateMinLimitToken` / `MaxLimitToken`, fixa `secure.refresh_rate_mode` e desabilita troca dinâmica — com 100% de restauração automática ao desconectar.
+- **Pacer nativo de FPS constante (`exynos-cfr-pacer`) + `⚡ Modo Performance (Emulador)`:**
+  - **Pacer `1x1` invisível (padrão no Desktop):** garante fluxo constante a `120 Hz` ou `60 Hz` sem cair para `2 FPS` em telas paradas ou oscilar entre pacotes de mouses Bluetooth (~`0,12 Mbps` parado).
+  - **`⚡ Modo Performance (Emulador)` (1 toque ao vivo sem desconectar o USB):** desliga o pacer (`setFramePacerEnabled(false)`) para a GPU Xclipse 530 compor apenas frames reais de emuladores pesados (`Xenolith`, `ARMSX2`, `ARMSX3`, `Lime3DS`), apaga o painel AMOLED do celular (`SurfaceControl.setDisplayPowerMode(OFF)`, zero burn-in/calor, com escudo contra toques acidentais) e pausa o `recentsWatcher`. Inclui toggle independente **`Pacer FPS: CONSTANTE / SOB DEMANDA`**.
+- **Qualidade padrão elevada para `120 Mbps` VBR + QP Clamp (`I<=20 / P<=22`)** no hardware MFC (`c2.exynos.hevc.encoder`).
+- **Documentação técnica (`CLAUDE.md`) e suíte de testes automatizados:**
+  - Testes unitários C11 compartilhados (`common/` + `tests/test_common_c.c`, validados em Linux GCC e MinGW/Wine) e testes JVM Android (`ProtocolAndPoolTest.kt`).
+
+### Corrigido & Otimizado (Latência, Áudio, CPU/GPU e Limpeza)
+- **Redução drástica de latência em jogos e fim de espiral de IDR a `120 Mbps`:**
+  - Fila TX de vídeo reduzida de `8` para **`4` slots** em `UsbAoaTransport.kt` + `clearQueuedVideoFrames()` e cooldown de `350 ms` no pedido de IDR, preservando isolamento estrito de pools (**Bug B1**: áudio e controle nunca perdem slots sob saturação USB) e preservação de keyframes IDR na fila.
+  - Fila de pacotes nos receptores Linux e Windows reduzida de `32` para **`8`**.
+  - **Receptor Linux (`decoder_vaapi.c` + `input_forwarder.c`):** removido `glFlush()` redundante antes de `SDL_GL_SwapWindow()`, `SDL_GL_SetSwapInterval(0)` reaplicado ao alternar tela cheia (`F11`), detalhamento ao vivo na barra de título (**`Host X ms (dec / swap | USB RTT)`**) e taxa de polling do mouse PC dobrada de `250 Hz` para **`500 Hz` (`2 ms`)** (também aplicado em `windows-receiver/src/input_win.c`, junto com `VK_LWIN`/`VK_RWIN` → `AMETA_META_ON`).
+  - **Cliques reais de janela no Desktop:** `PrivilegedDisplayService.injectMouseEvent()` agora sintetiza `ACTION_BUTTON_PRESS`/`ACTION_BUTTON_RELEASE` com `setActionButton()` preservando arrastos combinados; adicionada trava `isSwitchingMode` contra race condition ao trocar de modo ao vivo.
+- **Alívio de CPU/GPU para emuladores:**
+  - `MainActivity` reescrita com `setTextIfChanged` / `setEnabledIfChanged` e pausa total de redesenho com tela apagada (`MainActivity` + `RenderThread` caiu de `~7%` CPU para **`0,0%`** em stream ativo).
+  - Áudio `REMOTE_SUBMIX` ajustado de chunks de `5 ms` (`200 Hz`) para **`10 ms` (`480` frames, `100 Hz`)** cortando metade das syscalls/trocas de contexto, e prioridades das threads de vídeo/áudio/USB ajustadas para `THREAD_PRIORITY_MORE_FAVORABLE` (cooperativo com emuladores).
+  - Fixado `exynos-aosp-mirror` que anteriormente ficava limitado em `60 Hz` ao espelhar o display Desktop (agora roda a **`120.0 Hz`**, `presDeadline 8,33 ms`).
+- **Auditoria & limpeza de código morto (`acoes/varredura-de-bugs-e-codigo-lixo.md`):**
+  - Removido código órfão do backend descontinuado Radxa (`decoder_rkmpp.c`, `edid_probe.sh`), unificados headers C11 comuns em `common/` (`exd_common.h`, `android_input.h`, medidor deslizante de FPS `500 ms` @ `4 Hz`) e helpers Android em `AndroidHelpers.kt`, preservando intactos os blocos protegidos `H1–H7`.
+
+---
+
 ## [v0.2.0] — 2026-12-05
 
 ### Adicionado

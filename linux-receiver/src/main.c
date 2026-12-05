@@ -88,11 +88,16 @@ static void on_usb_packet(const exd_packet_header_t *hdr,
         }
 
         case EXD_PKT_HEARTBEAT_ACK: {
-            if (hdr->payload_len >= sizeof(uint64_t) && payload && app->verbose) {
+            if (hdr->payload_len >= sizeof(uint64_t) && payload) {
                 uint64_t sent_ns = 0;
                 memcpy(&sent_ns, payload, sizeof(sent_ns));
-                double rtt_ms = (double)(host_rx_ns - sent_ns) / 1e6;
-                fprintf(stderr, "[USB] RTT heartbeat: %.2f ms\n", rtt_ms);
+                if (host_rx_ns > sent_ns) {
+                    double rtt_ms = (double)(host_rx_ns - sent_ns) / 1e6;
+                    decoder_note_usb_rtt(app->dec, rtt_ms);
+                    if (app->verbose) {
+                        fprintf(stderr, "[USB] RTT heartbeat: %.2f ms\n", rtt_ms);
+                    }
+                }
             }
             break;
         }
@@ -214,7 +219,7 @@ int main(int argc, char **argv) {
         exd_aoa_device_t aoa;
         memset(&aoa, 0, sizeof(aoa));
 
-        decoder_update_title(dec, "Exynos Xclipse Mirror — Waiting for Samsung Galaxy A55 (USB)...");
+        decoder_update_title(dec, "Exynos USB Video — Waiting for Samsung Galaxy (USB AOA)...");
         rc = aoa_open_or_switch(usb_ctx, cfg.aoa_description, cfg.verbose, &aoa);
         if (rc != 0) {
             if (!cfg.wait_for_device) {
@@ -254,7 +259,7 @@ int main(int argc, char **argv) {
                 aoa.vid, aoa.pid);
         decoder_update_title(
             dec,
-            "Exynos Xclipse Mirror — USB AOA Connected! Waiting for Galaxy A55 stream..."
+            "Exynos USB Video — USB AOA Connected! Waiting for phone stream..."
         );
 
         if (cfg.benchmark_on_start) {
@@ -290,13 +295,13 @@ int main(int argc, char **argv) {
                 decoder_get_stats(dec, &st);
                 fprintf(stderr,
                         "[STATS] %ux%u | %.1f fps | rx=%llu dec=%llu disp=%llu skip=%llu | "
-                        "dec=%.2fms host=%.2fms | %s%s\n",
+                        "dec=%.2fms swap=%.2fms host=%.2fms usb_rtt=%.2fms | %s%s\n",
                         st.width, st.height, st.fps,
                         (unsigned long long)st.frames_received,
                         (unsigned long long)st.frames_decoded,
                         (unsigned long long)st.frames_presented,
                         (unsigned long long)st.frames_superseded,
-                        st.avg_decode_ms, st.avg_rx_to_present_ms,
+                        st.avg_decode_ms, st.avg_swap_ms, st.avg_rx_to_present_ms, st.avg_usb_rtt_ms,
                         st.using_hw_decode ? "HW" : "SW",
                         st.using_zero_copy ? "+DMA-BUF" : "");
             }

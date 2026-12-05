@@ -11,10 +11,11 @@ interface IPrivilegedDisplayService {
     DisplayMetricsInfo getNativeDisplayInfo() = 1;
 
     /**
-     * Starts zero-copy screen mirroring of Display 0 directly onto the MediaCodec input Surface.
+     * Starts zero-copy screen mirroring of Display 0 directly onto the MediaCodec input Surface
+     * at the requested target refresh rate (e.g. 120 Hz).
      * Returns 0 on success or negative error code.
      */
-    int startMirroring(in Surface encoderSurface, int width, int height) = 2;
+    int startMirroring(in Surface encoderSurface, int width, int height, int refreshRate) = 2;
 
     /**
      * Stops mirroring and releases the VirtualDisplay / SurfaceControl display handle.
@@ -23,8 +24,9 @@ interface IPrivilegedDisplayService {
 
     /**
      * Injects mouse or touch MotionEvent into Display 0 (native mirrored screen).
+     * Marked oneway so high-polling-rate mouse movement never blocks the USB RX thread.
      */
-    void injectMouseEvent(
+    oneway void injectMouseEvent(
         int action,
         int buttons,
         int flags,
@@ -37,9 +39,9 @@ interface IPrivilegedDisplayService {
     ) = 4;
 
     /**
-     * Injects keyboard KeyEvent into Display 0.
+     * Injects keyboard KeyEvent into Display 0 asynchronously.
      */
-    void injectKeyEvent(int action, int repeat, int androidKeyCode, int metaState) = 5;
+    oneway void injectKeyEvent(int action, int repeat, int androidKeyCode, int metaState) = 5;
 
     /**
      * Toggles SmartView-style 16:9 (1920x1080 landscape) vs native orientation.
@@ -81,6 +83,51 @@ interface IPrivilegedDisplayService {
      * Returns the connected Bluetooth audio output product name (via uid=2000), or null if disconnected.
      */
     String getConnectedBluetoothAudioName() = 12;
+
+    /**
+     * Locks Display 0 to its peak native refresh rate (e.g. 120 Hz) during mirroring so Samsung
+     * Adaptive Refresh Rate does not bounce 120 <-> 60 Hz when moving a mouse.
+     * Pass targetHz <= 0 to restore original system settings cleanly.
+     */
+    void setLockRefreshRate(int targetHz) = 13;
+
+    /**
+     * Starts native Google AOSP Desktop Mode on an independent secondary VirtualDisplay
+     * (e.g. 1920x1080 @ 200 DPI) with system decorations, freeform windowing, and automatic
+     * mouse/keyboard routing to the new virtual displayId.
+     * Returns the created virtual displayId (> 0) on success, or a negative error code.
+     */
+    int startAospDesktop(in Surface encoderSurface, int width, int height, int densityDpi) = 14;
+
+    /**
+     * Dismisses a stuck RecentsActivity (3 vertical bars overview) on the active AOSP Desktop display.
+     * Returns true if a Recents task was found and closed.
+     */
+    boolean dismissDesktopRecents() = 15;
+
+    /**
+     * Turns the physical phone AMOLED panel (Display 0) OFF (false) or ON (true) via SurfaceControl
+     * while keeping PowerManager awake and external AOSP Desktop streaming active.
+     * Automatically restored to true on stop/disconnect.
+     */
+    int setPhoneScreenPower(boolean screenOn) = 16;
+
+    /**
+     * Returns [taskId, left, top, right, bottom] if RecentsActivity (3 vertical bars) is currently
+     * visible on the active AOSP Desktop display, or null otherwise.
+     */
+    int[] getDesktopRecentsBounds() = 17;
+
+    /**
+     * Brings the app menu Activity back to Display 0 via uid=2000 shell (exempt from BAL).
+     */
+    oneway void bringAppMenuToDisplay0(String componentName) = 18;
+
+    /**
+     * Enables (true = constant 120/60 FPS) or disables (false = on-demand for heavy emulators)
+     * the 1x1 SurfaceControl frame pacer live without interrupting the active video stream.
+     */
+    void setFramePacerEnabled(boolean enabled) = 19;
 
     /**
      * Cleanly terminates the Shizuku UserService process.

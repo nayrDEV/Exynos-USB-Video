@@ -7,7 +7,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-#if defined(EXD_TARGET_DESKTOP)
 #include <SDL2/SDL.h>
 
 /* Power-of-two ring capacity: 131072 bytes (~341 ms @ 48kHz stereo F32LE) */
@@ -73,6 +72,32 @@ static void sdl_audio_cb(void *userdata, Uint8 *stream, int len) {
     }
 
     if (take < want) {
+        /* Soft fade-out on the last 16 frames prevents harsh DC-step crack/pop on underrun */
+        if (take > 0 && aud->bytes_per_frame > 0) {
+            uint32_t frames = take / aud->bytes_per_frame;
+            uint32_t fade = (frames < 16u) ? frames : 16u;
+            uint32_t start_f = frames - fade;
+            if (aud->cfg.format == EXD_AUDIO_FMT_F32LE) {
+                float *samples = (float *)stream;
+                uint32_t ch = aud->cfg.channels;
+                for (uint32_t f = 0; f < fade; f++) {
+                    float g = (float)(fade - 1u - f) / (float)fade;
+                    for (uint32_t c = 0; c < ch; c++) {
+                        samples[(start_f + f) * ch + c] *= g;
+                    }
+                }
+            } else if (aud->cfg.format == EXD_AUDIO_FMT_S16LE) {
+                int16_t *samples = (int16_t *)stream;
+                uint32_t ch = aud->cfg.channels;
+                for (uint32_t f = 0; f < fade; f++) {
+                    float g = (float)(fade - 1u - f) / (float)fade;
+                    for (uint32_t c = 0; c < ch; c++) {
+                        samples[(start_f + f) * ch + c] =
+                            (int16_t)((float)samples[(start_f + f) * ch + c] * g);
+                    }
+                }
+            }
+        }
         memset(stream + take, 0, want - take);
         aud->underruns++;
         aud->primed = false;
@@ -158,10 +183,10 @@ int audio_configure(exd_audio_t *aud, const exd_audio_config_t *acfg) {
     pthread_mutex_lock(&aud->mtx);
     aud->cfg = *acfg;
     aud->bytes_per_frame = bpf;
-    /* Low-latency profile: prime at 10ms, trim back to 15ms if queue drifts above 40ms */
-    aud->prime_bytes  = align_frame_down((bytes_per_sec * 10u) / 1000u, bpf);
-    aud->target_bytes = align_frame_down((bytes_per_sec * 15u) / 1000u, bpf);
-    aud->max_bytes    = align_frame_down((bytes_per_sec * 40u) / 1000u, bpf);
+    /* Glitch-free low-latency profile: prime at 24ms, trim back to 30ms only if queue exceeds 80ms */
+    aud->prime_bytes  = align_frame_down((bytes_per_sec * 24u) / 1000u, bpf);
+    aud->target_bytes = align_frame_down((bytes_per_sec * 30u) / 1000u, bpf);
+    aud->max_bytes    = align_frame_down((bytes_per_sec * 80u) / 1000u, bpf);
     if (aud->max_bytes > AUDIO_RING_CAP / 2u) {
         aud->max_bytes = align_frame_down(AUDIO_RING_CAP / 2u, bpf);
     }
@@ -244,27 +269,16 @@ void audio_reset(exd_audio_t *aud) {
         SDL_PauseAudioDevice(aud->dev_id, 1);
     }
     pthread_mutex_lock(&aud->mtx);
+    if (aud->verbose && (aud->underruns > 0 || aud->overruns > 0)) {
+        fprintf(stderr, "[AUDIO] Session audio drift stats: underruns=%llu overruns=%llu\n",
+                (unsigned long long)aud->underruns,
+                (unsigned long long)aud->overruns);
+    }
     aud->r_pos = 0;
     aud->w_pos = 0;
     aud->avail = 0;
     aud->primed = false;
+    aud->underruns = 0;
+    aud->overruns = 0;
     pthread_mutex_unlock(&aud->mtx);
 }
-
-#else /* TARGET_RADXA stub */
-
-struct exd_audio {
-    int unused;
-};
-
-exd_audio_t *audio_create(bool verbose) {
-    (void)verbose;
-    return (exd_audio_t *)calloc(1, sizeof(exd_audio_t));
-}
-
-void audio_destroy(exd_audio_t *aud) { free(aud); }
-int  audio_configure(exd_audio_t *aud, const exd_audio_config_t *acfg) { (void)aud; (void)acfg; return 0; }
-void audio_push_pcm(exd_audio_t *aud, const uint8_t *pcm, size_t len) { (void)aud; (void)pcm; (void)len; }
-void audio_reset(exd_audio_t *aud) { (void)aud; }
-
-#endif

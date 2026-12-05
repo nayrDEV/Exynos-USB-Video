@@ -31,7 +31,6 @@ object ExynosXclipseValidator {
         val socFriendlyName: String,
         val hardware: String,
         val gpuRenderer: String,
-        val gpuVendor: String,
         val reason: String
     )
 
@@ -43,14 +42,10 @@ object ExynosXclipseValidator {
 
         val manufacturer = Build.MANUFACTURER ?: "unknown"
         val deviceModel = Build.MODEL ?: "unknown"
-        val socModel = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            Build.SOC_MODEL ?: "unknown"
-        } else {
-            "unknown"
-        }
+        val socModel = Build.SOC_MODEL ?: "unknown"
         val hardware = Build.HARDWARE ?: "unknown"
         val boardPlatform = readSystemProperty("ro.board.platform")
-        val (gpuVendor, gpuRenderer) = queryEglGpuStrings()
+        val gpuRenderer = queryEglGpuRenderer()
 
         val combinedSoc = "$socModel $hardware $boardPlatform".lowercase()
         val matchedKnown = KNOWN_EXYNOS_XCLIPSE_SOCS.entries.firstOrNull { (key, _) ->
@@ -85,7 +80,6 @@ object ExynosXclipseValidator {
             socFriendlyName = friendly,
             hardware = hardware,
             gpuRenderer = gpuRenderer,
-            gpuVendor = gpuVendor,
             reason = reason
         )
 
@@ -109,15 +103,15 @@ object ExynosXclipseValidator {
         }
     }
 
-    private fun queryEglGpuStrings(): Pair<String, String> {
+    private fun queryEglGpuRenderer(): String {
         val dpy = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY)
         if (dpy == EGL14.EGL_NO_DISPLAY) {
-            return "unknown" to "EGL_NO_DISPLAY"
+            return "EGL_NO_DISPLAY"
         }
 
         val version = IntArray(2)
         if (!EGL14.eglInitialize(dpy, version, 0, version, 1)) {
-            return "unknown" to "EGL_INIT_FAILED"
+            return "EGL_INIT_FAILED"
         }
 
         var ctx = EGL14.EGL_NO_CONTEXT
@@ -136,7 +130,7 @@ object ExynosXclipseValidator {
             if (!EGL14.eglChooseConfig(dpy, configAttribs, 0, configs, 0, 1, numConfig, 0) ||
                 numConfig[0] <= 0 || configs[0] == null
             ) {
-                return "unknown" to "EGL_NO_CONFIG"
+                return "EGL_NO_CONFIG"
             }
 
             val ctxAttribs = intArrayOf(
@@ -145,7 +139,7 @@ object ExynosXclipseValidator {
             )
             ctx = EGL14.eglCreateContext(dpy, configs[0], EGL14.EGL_NO_CONTEXT, ctxAttribs, 0)
             if (ctx == EGL14.EGL_NO_CONTEXT) {
-                return "unknown" to "EGL_NO_CONTEXT"
+                return "EGL_NO_CONTEXT"
             }
 
             val surfAttribs = intArrayOf(
@@ -155,19 +149,17 @@ object ExynosXclipseValidator {
             )
             surface = EGL14.eglCreatePbufferSurface(dpy, configs[0], surfAttribs, 0)
             if (surface == EGL14.EGL_NO_SURFACE) {
-                return "unknown" to "EGL_NO_SURFACE"
+                return "EGL_NO_SURFACE"
             }
 
             if (!EGL14.eglMakeCurrent(dpy, surface, surface, ctx)) {
-                return "unknown" to "EGL_MAKE_CURRENT_FAILED"
+                return "EGL_MAKE_CURRENT_FAILED"
             }
 
-            val vendor = GLES20.glGetString(GLES20.GL_VENDOR) ?: "unknown"
-            val renderer = GLES20.glGetString(GLES20.GL_RENDERER) ?: "unknown"
-            vendor to renderer
+            GLES20.glGetString(GLES20.GL_RENDERER) ?: "unknown"
         } catch (t: Throwable) {
             Log.e(TAG, "EGL probe error", t)
-            "unknown" to "EGL_ERROR:${t.javaClass.simpleName}"
+            "EGL_ERROR:${t.javaClass.simpleName}"
         } finally {
             EGL14.eglMakeCurrent(dpy, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT)
             if (surface != EGL14.EGL_NO_SURFACE) EGL14.eglDestroySurface(dpy, surface)

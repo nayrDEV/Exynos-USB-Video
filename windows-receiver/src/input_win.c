@@ -1,6 +1,6 @@
 #include "win_receiver.h"
+#include "android_input.h"
 
-#include <math.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -9,50 +9,6 @@
 #include <xinput.h>
 
 typedef DWORD (WINAPI *PFN_XInputGetState)(DWORD, XINPUT_STATE *);
-
-enum {
-    AKEY_UNKNOWN      = 0,
-    AKEY_HOME         = 3,
-    AKEY_BACK         = 4,
-    AKEY_0            = 7,
-    AKEY_A            = 29,
-    AKEY_COMMA        = 55,
-    AKEY_PERIOD       = 56,
-    AKEY_ALT_LEFT     = 57,
-    AKEY_ALT_RIGHT    = 58,
-    AKEY_SHIFT_LEFT   = 59,
-    AKEY_SHIFT_RIGHT  = 60,
-    AKEY_TAB          = 61,
-    AKEY_SPACE        = 62,
-    AKEY_ENTER        = 66,
-    AKEY_DEL          = 67,
-    AKEY_GRAVE        = 68,
-    AKEY_MINUS        = 69,
-    AKEY_EQUALS       = 70,
-    AKEY_LEFT_BRACKET = 71,
-    AKEY_RIGHT_BRACKET= 72,
-    AKEY_BACKSLASH    = 73,
-    AKEY_SEMICOLON    = 74,
-    AKEY_APOSTROPHE   = 75,
-    AKEY_SLASH        = 76,
-    AKEY_PAGE_UP      = 92,
-    AKEY_PAGE_DOWN    = 93,
-    AKEY_ESCAPE       = 111,
-    AKEY_FORWARD_DEL  = 112,
-    AKEY_CTRL_LEFT    = 113,
-    AKEY_CTRL_RIGHT   = 114,
-    AKEY_CAPS_LOCK    = 115,
-    AKEY_META_LEFT    = 117,
-    AKEY_META_RIGHT   = 118,
-    AKEY_MOVE_HOME    = 122,
-    AKEY_MOVE_END     = 123,
-    AKEY_INSERT       = 124,
-    AKEY_F1           = 131,
-    AKEY_DPAD_UP      = 19,
-    AKEY_DPAD_DOWN    = 20,
-    AKEY_DPAD_LEFT    = 21,
-    AKEY_DPAD_RIGHT   = 22,
-};
 
 struct exd_win_input {
     HWND               hwnd;
@@ -64,6 +20,9 @@ struct exd_win_input {
 
     bool               touch_mouse;
     uint8_t            mouse_buttons;
+    uint64_t           last_motion_tx_ns;
+    int                last_motion_x;
+    int                last_motion_y;
 
     /* XInput dynamic loader (xinput1_4.dll -> Win7 built-in xinput9_1_0.dll) */
     HMODULE            mod_xinput;
@@ -125,39 +84,45 @@ static uint32_t vk_to_android(WPARAM vk, LPARAM lp) {
 
 static uint32_t current_android_metastate(void) {
     uint32_t m = 0;
-    if (GetKeyState(VK_LSHIFT) & 0x8000)   m |= 0x01u | 0x40u;
-    if (GetKeyState(VK_RSHIFT) & 0x8000)   m |= 0x01u | 0x80u;
-    if (GetKeyState(VK_LCONTROL) & 0x8000) m |= 0x1000u | 0x2000u;
-    if (GetKeyState(VK_RCONTROL) & 0x8000) m |= 0x1000u | 0x4000u;
-    if (GetKeyState(VK_LMENU) & 0x8000)    m |= 0x02u | 0x10u;
-    if (GetKeyState(VK_RMENU) & 0x8000)    m |= 0x02u | 0x20u;
+    if (GetKeyState(VK_LSHIFT) & 0x8000)   m |= AMETA_SHIFT_ON | AMETA_SHIFT_LEFT_ON;
+    if (GetKeyState(VK_RSHIFT) & 0x8000)   m |= AMETA_SHIFT_ON | AMETA_SHIFT_RIGHT_ON;
+    if (GetKeyState(VK_LCONTROL) & 0x8000) m |= AMETA_CTRL_ON  | AMETA_CTRL_LEFT_ON;
+    if (GetKeyState(VK_RCONTROL) & 0x8000) m |= AMETA_CTRL_ON  | AMETA_CTRL_RIGHT_ON;
+    if (GetKeyState(VK_LMENU) & 0x8000)    m |= AMETA_ALT_ON   | AMETA_ALT_LEFT_ON;
+    if (GetKeyState(VK_RMENU) & 0x8000)    m |= AMETA_ALT_ON   | AMETA_ALT_RIGHT_ON;
+    if ((GetKeyState(VK_LWIN) & 0x8000) || (GetKeyState(VK_RWIN) & 0x8000)) {
+        m |= AMETA_META_ON;
+    }
     return m;
 }
 
-static bool map_client_to_norm(exd_win_input_t *inp, int cx, int cy, int32_t *nx, int32_t *ny) {
-    if (!inp->dec) return false;
-    exd_viewport_t vp;
-    win_decoder_get_viewport(inp->dec, &vp);
-    if (vp.video_w <= 0 || vp.video_h <= 0) return false;
-    double rx = (double)(cx - vp.video_x) / (double)vp.video_w;
-    double ry = (double)(cy - vp.video_y) / (double)vp.video_h;
-    if (rx < 0.0) rx = 0.0;
-    if (rx > 1.0) rx = 1.0;
-    if (ry < 0.0) ry = 0.0;
-    if (ry > 1.0) ry = 1.0;
-    *nx = (int32_t)llround(rx * 65535.0);
-    *ny = (int32_t)llround(ry * 65535.0);
-    return true;
+static uint8_t win_mouse_btn_mask(UINT msg, WPARAM wp) {
+    switch (msg) {
+        case WM_LBUTTONDOWN:
+        case WM_LBUTTONUP:   return EXD_MOUSE_BTN_LEFT;
+        case WM_RBUTTONDOWN:
+        case WM_RBUTTONUP:   return EXD_MOUSE_BTN_RIGHT;
+        case WM_MBUTTONDOWN:
+        case WM_MBUTTONUP:   return EXD_MOUSE_BTN_MIDDLE;
+        case WM_XBUTTONDOWN:
+        case WM_XBUTTONUP:
+            return (GET_XBUTTON_WPARAM(wp) == XBUTTON1) ? EXD_MOUSE_BTN_BACK : EXD_MOUSE_BTN_FORWARD;
+        default:
+            return 0;
+    }
 }
 
 static void send_mouse(exd_win_input_t *inp, uint8_t action, int cx, int cy, int32_t vs, int32_t hs) {
     EnterCriticalSection(&inp->cs);
     exd_usb_stream_t *stream = inp->stream;
+    exd_win_decoder_t *dec = inp->dec;
     LeaveCriticalSection(&inp->cs);
-    if (!stream) return;
+    if (!stream || !dec) return;
 
+    exd_viewport_t vp;
+    win_decoder_get_viewport(dec, &vp);
     int32_t nx = 0, ny = 0;
-    if (!map_client_to_norm(inp, cx, cy, &nx, &ny)) return;
+    if (!exd_map_viewport_norm(&vp, cx, cy, &nx, &ny)) return;
 
     exd_hid_mouse_t pkt;
     pkt.action  = action;
@@ -171,19 +136,12 @@ static void send_mouse(exd_win_input_t *inp, uint8_t action, int cx, int cy, int
 }
 
 static uint8_t xinput_dpad_to_hat(WORD w) {
-    bool u = (w & XINPUT_GAMEPAD_DPAD_UP) != 0;
-    bool d = (w & XINPUT_GAMEPAD_DPAD_DOWN) != 0;
-    bool l = (w & XINPUT_GAMEPAD_DPAD_LEFT) != 0;
-    bool r = (w & XINPUT_GAMEPAD_DPAD_RIGHT) != 0;
-    if (u && r) return 1;
-    if (d && r) return 3;
-    if (d && l) return 5;
-    if (u && l) return 7;
-    if (u)      return 0;
-    if (r)      return 2;
-    if (d)      return 4;
-    if (l)      return 6;
-    return 8;
+    return exd_dpad_to_hat(
+        (w & XINPUT_GAMEPAD_DPAD_UP) != 0,
+        (w & XINPUT_GAMEPAD_DPAD_DOWN) != 0,
+        (w & XINPUT_GAMEPAD_DPAD_LEFT) != 0,
+        (w & XINPUT_GAMEPAD_DPAD_RIGHT) != 0
+    );
 }
 
 static DWORD WINAPI xinput_poll_thread(LPVOID arg) {
@@ -301,6 +259,7 @@ void win_input_unbind_session(exd_win_input_t *inp) {
     inp->aoa_dev = NULL;
     inp->stream = NULL;
     inp->pad_connected = false;
+    inp->last_motion_tx_ns = 0;
     LeaveCriticalSection(&inp->cs);
 }
 
@@ -373,7 +332,14 @@ bool win_input_handle_msg(exd_win_input_t *inp,
             int x = GET_X_LPARAM(lp), y = GET_Y_LPARAM(lp);
             uint8_t act = (inp->mouse_buttons != 0) ? EXD_MOUSE_MOVE : EXD_MOUSE_HOVER;
             if (!inp->touch_mouse || inp->mouse_buttons != 0) {
-                send_mouse(inp, act, x, y, 0, 0);
+                uint64_t now = exd_now_ns();
+                if ((x != inp->last_motion_x || y != inp->last_motion_y) &&
+                    (now - inp->last_motion_tx_ns >= 2000000ULL)) {
+                    inp->last_motion_x = x;
+                    inp->last_motion_y = y;
+                    inp->last_motion_tx_ns = now;
+                    send_mouse(inp, act, x, y, 0, 0);
+                }
             }
             return true;
         }
@@ -382,12 +348,9 @@ bool win_input_handle_msg(exd_win_input_t *inp,
         case WM_RBUTTONDOWN:
         case WM_MBUTTONDOWN:
         case WM_XBUTTONDOWN: {
+            inp->last_motion_tx_ns = 0;
             SetCapture(inp->hwnd);
-            uint8_t m = (msg == WM_LBUTTONDOWN) ? EXD_MOUSE_BTN_LEFT :
-                        (msg == WM_RBUTTONDOWN) ? EXD_MOUSE_BTN_RIGHT :
-                        (msg == WM_MBUTTONDOWN) ? EXD_MOUSE_BTN_MIDDLE :
-                        (GET_XBUTTON_WPARAM(wp) == XBUTTON1 ? EXD_MOUSE_BTN_BACK : EXD_MOUSE_BTN_FORWARD);
-            inp->mouse_buttons |= m;
+            inp->mouse_buttons |= win_mouse_btn_mask(msg, wp);
             send_mouse(inp, EXD_MOUSE_DOWN, GET_X_LPARAM(lp), GET_Y_LPARAM(lp), 0, 0);
             return true;
         }
@@ -396,11 +359,8 @@ bool win_input_handle_msg(exd_win_input_t *inp,
         case WM_RBUTTONUP:
         case WM_MBUTTONUP:
         case WM_XBUTTONUP: {
-            uint8_t m = (msg == WM_LBUTTONUP) ? EXD_MOUSE_BTN_LEFT :
-                        (msg == WM_RBUTTONUP) ? EXD_MOUSE_BTN_RIGHT :
-                        (msg == WM_MBUTTONUP) ? EXD_MOUSE_BTN_MIDDLE :
-                        (GET_XBUTTON_WPARAM(wp) == XBUTTON1 ? EXD_MOUSE_BTN_BACK : EXD_MOUSE_BTN_FORWARD);
-            inp->mouse_buttons &= (uint8_t)~m;
+            inp->last_motion_tx_ns = 0;
+            inp->mouse_buttons &= (uint8_t)~win_mouse_btn_mask(msg, wp);
             if (inp->mouse_buttons == 0) ReleaseCapture();
             send_mouse(inp, EXD_MOUSE_UP, GET_X_LPARAM(lp), GET_Y_LPARAM(lp), 0, 0);
             return true;
@@ -408,6 +368,7 @@ bool win_input_handle_msg(exd_win_input_t *inp,
 
         case WM_MOUSEWHEEL:
         case WM_MOUSEHWHEEL: {
+            inp->last_motion_tx_ns = 0;
             POINT pt = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
             ScreenToClient(inp->hwnd, &pt);
             int32_t delta = (int32_t)GET_WHEEL_DELTA_WPARAM(wp);

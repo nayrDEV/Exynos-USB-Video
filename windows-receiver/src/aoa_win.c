@@ -136,7 +136,6 @@ void win_usb_diagnose_driver(exd_win_usb_diag_t *out_diag) {
                 aoa_bad.pid = pid;
                 wcsncpy(aoa_bad.device_name, desc, 127);
                 format_friendly_driver_w(svc, aoa_bad.driver_name, 64);
-                wcsncpy(aoa_bad.hw_id, hwid, 159);
             }
         } else if (is_sam) {
             found_samsung = true;
@@ -149,7 +148,6 @@ void win_usb_diagnose_driver(exd_win_usb_diag_t *out_diag) {
                 sam_bad.pid = pid;
                 wcsncpy(sam_bad.device_name, desc, 127);
                 format_friendly_driver_w(svc, sam_bad.driver_name, 64);
-                wcsncpy(sam_bad.hw_id, hwid, 159);
             }
         }
     }

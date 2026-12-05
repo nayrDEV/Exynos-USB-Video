@@ -1,5 +1,6 @@
 package com.nayrdev.exynosdisplay
 
+import android.app.ActivityOptions
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -30,7 +31,11 @@ import java.io.IOException
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledExecutorService
+import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Foreground service hosting the zero-copy mirror + Studio Lossless LPCM audio pipeline:
@@ -50,23 +55,44 @@ class MirrorForegroundService : Service() {
         const val ACTION_UPDATE_SETTINGS = "com.nayrdev.exynosdisplay.ACTION_UPDATE_SETTINGS"
         const val ACTION_UPDATE_AUDIO_ROUTE = "com.nayrdev.exynosdisplay.ACTION_UPDATE_AUDIO_ROUTE"
         const val ACTION_CYCLE_AUDIO_ROUTE = "com.nayrdev.exynosdisplay.ACTION_CYCLE_AUDIO_ROUTE"
+        const val ACTION_DISMISS_RECENTS = "com.nayrdev.exynosdisplay.ACTION_DISMISS_RECENTS"
+        const val ACTION_TOGGLE_PHONE_SCREEN = "com.nayrdev.exynosdisplay.ACTION_TOGGLE_PHONE_SCREEN"
+        const val ACTION_TOGGLE_PERFORMANCE_MODE = "com.nayrdev.exynosdisplay.ACTION_TOGGLE_PERFORMANCE_MODE"
+        const val ACTION_TOGGLE_FRAME_PACER = "com.nayrdev.exynosdisplay.ACTION_TOGGLE_FRAME_PACER"
+        const val ACTION_REASSERT_MENU_LOCK = "com.nayrdev.exynosdisplay.ACTION_REASSERT_MENU_LOCK"
         const val EXTRA_BITRATE_MBPS = "extra_bitrate_mbps"
+
+        const val AOSP_DESKTOP_WIDTH = 1920
+        const val AOSP_DESKTOP_HEIGHT = 1080
+        const val AOSP_DESKTOP_DPI = 200
 
         @Volatile
         var currentState: StreamTelemetry = StreamTelemetry()
             private set
 
         @Volatile
-        var configuredBitrateMbps: Int = 100
+        var configuredBitrateMbps: Int = 120
+
+        @Volatile
+        var configuredTargetFps: Int = 120
 
         @Volatile
         var configuredUseVbr: Boolean = true
 
         @Volatile
-        var configuredForce16x9: Boolean = false
+        var configuredDisplayMode: Int = Protocol.DISPLAY_MODE_NATIVE
 
         @Volatile
         var configuredAudioRoute: Int = Protocol.AUDIO_ROUTE_USB_PC
+
+        @Volatile
+        var configuredLockPhoneToApp: Boolean = true
+
+        @Volatile
+        var configuredPerformanceMode: Boolean = false
+
+        @Volatile
+        var configuredFramePacer: Boolean = true
     }
 
     data class StreamTelemetry(
@@ -75,20 +101,32 @@ class MirrorForegroundService : Service() {
         val width: Int = 0,
         val height: Int = 0,
         val fps: Int = 0,
-        val bitrateMbps: Int = 100,
+        val bitrateMbps: Int = 120,
         val useVbr: Boolean = true,
-        val force16x9: Boolean = false,
+        val displayMode: Int = Protocol.DISPLAY_MODE_NATIVE,
+        val virtualDisplayId: Int = Display.DEFAULT_DISPLAY,
         val audioRoute: Int = Protocol.AUDIO_ROUTE_USB_PC,
         val audioActive: Boolean = false,
         val audioLabel: String = "USB (PC) — 48kHz Lossless",
         val codecName: String = "",
         val framesSent: Long = 0,
-        val benchmarkVisible: Boolean = false
+        val benchmarkVisible: Boolean = false,
+        val phoneScreenOff: Boolean = false,
+        val lockPhoneToApp: Boolean = true,
+        val performanceMode: Boolean = false,
+        val framePacerEnabled: Boolean = true
     )
 
     private val worker = Executors.newSingleThreadExecutor { r ->
         Thread(r, "exynos-mirror-ctrl").apply { isDaemon = true }
     }
+    private val recentsWatcher: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor { r ->
+        Thread(r, "exynos-recents-watch").apply { isDaemon = true }
+    }
+    private var recentsWatchTask: ScheduledFuture<*>? = null
+    private val lastRecentsDismissMs = AtomicLong(0L)
+    private val lastDismissedRecentsTaskId = AtomicLong(-1L)
+
     private val mainHandler = Handler(Looper.getMainLooper())
     private val isStreaming = AtomicBoolean(false)
     private val audioPipeRunning = AtomicBoolean(false)
@@ -98,6 +136,7 @@ class MirrorForegroundService : Service() {
     private lateinit var powerManager: PowerManager
     private lateinit var shizukuBridge: ShizukuBridge
     private lateinit var benchmarkOverlay: BenchmarkOverlay
+    private lateinit var recentsCloseOverlay: DesktopRecentsCloseOverlay
 
     private var wakeLock: PowerManager.WakeLock? = null
     private var transport: UsbAoaTransport? = null
@@ -113,15 +152,29 @@ class MirrorForegroundService : Service() {
     private var lastRotation: Int = -1
     private var lastWidth: Int = 0
     private var lastHeight: Int = 0
-    private var appliedForce16x9: Boolean = false
-    private var appliedBitrateMbps: Int = 100
+    private var appliedDisplayMode: Int = Protocol.DISPLAY_MODE_NATIVE
+    private var appliedBitrateMbps: Int = 120
+    private var appliedTargetFps: Int = 120
     private var appliedUseVbr: Boolean = true
+    private var activeVirtualDisplayId: Int = Display.DEFAULT_DISPLAY
+    @Volatile
+    private var isSwitchingMode: Boolean = false
 
     private val usbDetachReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
-            if (intent?.action == UsbManager.ACTION_USB_ACCESSORY_DETACHED) {
-                Log.i(TAG, "USB_ACCESSORY_DETACHED broadcast received; stopping mirror cleanly")
-                worker.execute { teardownSession("USB cable detached") }
+            when (intent?.action) {
+                UsbManager.ACTION_USB_ACCESSORY_DETACHED -> {
+                    Log.i(TAG, "USB_ACCESSORY_DETACHED broadcast received; stopping mirror cleanly")
+                    worker.execute { teardownSession("USB cable detached") }
+                }
+                Intent.ACTION_SCREEN_ON -> {
+                    if (currentState.phoneScreenOff) {
+                        currentState = currentState.copy(phoneScreenOff = false)
+                        worker.execute {
+                            try { shizukuBridge.service?.setPhoneScreenPower(true) } catch (_: Throwable) {}
+                        }
+                    }
+                }
             }
         }
     }
@@ -142,9 +195,22 @@ class MirrorForegroundService : Service() {
         powerManager = getSystemService(Context.POWER_SERVICE) as PowerManager
         shizukuBridge = ShizukuBridge(packageName)
         benchmarkOverlay = BenchmarkOverlay(this)
+        recentsCloseOverlay = DesktopRecentsCloseOverlay(this) {
+            lastRecentsDismissMs.set(SystemClock.uptimeMillis())
+            worker.execute {
+                try {
+                    shizukuBridge.service?.dismissDesktopRecents()
+                } catch (t: Throwable) {
+                    Log.w(TAG, "dismissDesktopRecents from overlay warning: ${t.message}")
+                }
+            }
+        }
 
         createNotificationChannel()
-        val filter = IntentFilter(UsbManager.ACTION_USB_ACCESSORY_DETACHED)
+        val filter = IntentFilter().apply {
+            addAction(UsbManager.ACTION_USB_ACCESSORY_DETACHED)
+            addAction(Intent.ACTION_SCREEN_ON)
+        }
         ContextCompat.registerReceiver(this, usbDetachReceiver, filter, ContextCompat.RECEIVER_EXPORTED)
         displayManager.registerDisplayListener(displayListener, mainHandler)
     }
@@ -196,6 +262,101 @@ class MirrorForegroundService : Service() {
                 return START_NOT_STICKY
             }
 
+            ACTION_DISMISS_RECENTS -> {
+                lastRecentsDismissMs.set(SystemClock.uptimeMillis())
+                mainHandler.post { recentsCloseOverlay.hide() }
+                worker.execute {
+                    try {
+                        shizukuBridge.service?.dismissDesktopRecents()
+                    } catch (t: Throwable) {
+                        Log.w(TAG, "dismissDesktopRecents warning: ${t.message}")
+                    }
+                }
+                return START_NOT_STICKY
+            }
+
+            ACTION_TOGGLE_PHONE_SCREEN -> {
+                worker.execute {
+                    val priv = shizukuBridge.service ?: return@execute
+                    val wantOff = !currentState.phoneScreenOff
+                    val rc = try {
+                        priv.setPhoneScreenPower(!wantOff)
+                    } catch (_: Throwable) {
+                        -1
+                    }
+                    if (rc == 0) {
+                        currentState = currentState.copy(phoneScreenOff = wantOff)
+                    }
+                }
+                return START_NOT_STICKY
+            }
+
+            ACTION_TOGGLE_PERFORMANCE_MODE -> {
+                worker.execute {
+                    val enablePerf = !configuredPerformanceMode
+                    configuredPerformanceMode = enablePerf
+                    configuredFramePacer = !enablePerf
+                    val priv = shizukuBridge.service
+                    if (priv != null && isStreaming.get()) {
+                        try { priv.setFramePacerEnabled(configuredFramePacer) } catch (_: Throwable) {}
+                        if (enablePerf) {
+                            stopDesktopRecentsWatcher()
+                            val rc = try { priv.setPhoneScreenPower(false) } catch (_: Throwable) { -1 }
+                            currentState = currentState.copy(
+                                performanceMode = true,
+                                framePacerEnabled = false,
+                                phoneScreenOff = (rc == 0)
+                            )
+                        } else {
+                            try { priv.setPhoneScreenPower(true) } catch (_: Throwable) {}
+                            if (appliedDisplayMode == Protocol.DISPLAY_MODE_AOSP_DESKTOP) {
+                                startDesktopRecentsWatcher()
+                            }
+                            currentState = currentState.copy(
+                                performanceMode = false,
+                                framePacerEnabled = true,
+                                phoneScreenOff = false
+                            )
+                        }
+                        activeDisplayInfo?.let { updateActiveNotification(it) }
+                    } else {
+                        currentState = currentState.copy(
+                            performanceMode = enablePerf,
+                            framePacerEnabled = configuredFramePacer
+                        )
+                    }
+                }
+                return START_NOT_STICKY
+            }
+
+            ACTION_TOGGLE_FRAME_PACER -> {
+                worker.execute {
+                    val wantPacer = !configuredFramePacer
+                    configuredFramePacer = wantPacer
+                    if (wantPacer) {
+                        configuredPerformanceMode = false
+                    }
+                    val priv = shizukuBridge.service
+                    if (priv != null && isStreaming.get()) {
+                        try { priv.setFramePacerEnabled(wantPacer) } catch (_: Throwable) {}
+                    }
+                    currentState = currentState.copy(
+                        framePacerEnabled = wantPacer,
+                        performanceMode = configuredPerformanceMode
+                    )
+                }
+                return START_NOT_STICKY
+            }
+
+            ACTION_REASSERT_MENU_LOCK -> {
+                if (isStreaming.get() && configuredLockPhoneToApp &&
+                    appliedDisplayMode == Protocol.DISPLAY_MODE_AOSP_DESKTOP
+                ) {
+                    mainHandler.postDelayed({ bringAppMenuToPhoneDisplay() }, 180L)
+                }
+                return START_NOT_STICKY
+            }
+
             ACTION_START_ACCESSORY, null -> {
                 val gate = ExynosXclipseValidator.validate()
                 if (!gate.isSupported) {
@@ -209,7 +370,7 @@ class MirrorForegroundService : Service() {
                     ?: configuredBitrateMbps
                 configuredBitrateMbps = requestedMbps.coerceIn(20, 120)
 
-                val accessory = extractAccessory(intent) ?: usbManager.accessoryList?.firstOrNull()
+                val accessory = intent.getUsbAccessoryExtra() ?: usbManager.accessoryList?.firstOrNull()
                 if (accessory == null) {
                     Log.w(TAG, "No USB AOA accessory present")
                     currentState = StreamTelemetry(active = false, status = "No USB AOA accessory attached")
@@ -217,21 +378,11 @@ class MirrorForegroundService : Service() {
                     return START_NOT_STICKY
                 }
 
-                promoteToForeground("Connecting Exynos Xclipse USB 2.0 mirror...")
+                promoteToForeground("Connecting Exynos USB Video mirror...")
                 worker.execute { startSession(accessory) }
             }
         }
         return START_NOT_STICKY
-    }
-
-    @Suppress("DEPRECATION")
-    private fun extractAccessory(intent: Intent?): UsbAccessory? {
-        if (intent == null) return null
-        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            intent.getParcelableExtra(UsbManager.EXTRA_ACCESSORY, UsbAccessory::class.java)
-        } else {
-            intent.getParcelableExtra(UsbManager.EXTRA_ACCESSORY)
-        }
     }
 
     @Suppress("DEPRECATION")
@@ -292,19 +443,10 @@ class MirrorForegroundService : Service() {
         // Prevent phone screen from ever dimming or locking while mirroring
         acquireKeepAwake(priv)
 
-        if (configuredForce16x9) {
-            try {
-                priv.setAspectMode(true)
-                Thread.sleep(250)
-            } catch (t: Throwable) {
-                Log.w(TAG, "Failed enabling SmartView 16:9 mode: ${t.message}")
-            }
-        }
-
-        val info = try {
-            priv.nativeDisplayInfo
-        } catch (t: Throwable) {
-            Log.e(TAG, "Failed to query native display info", t)
+        val targetMode = configuredDisplayMode
+        val info = prepareDisplayModeAndInfo(priv, targetMode, previousMode = Protocol.DISPLAY_MODE_NATIVE)
+        if (info == null) {
+            try { priv.restoreNativeDisplay() } catch (_: Throwable) {}
             releaseKeepAwake(priv)
             updateState(active = false, status = "Failed reading native display metrics")
             stopForegroundAndSelf()
@@ -315,10 +457,19 @@ class MirrorForegroundService : Service() {
         lastWidth = info.width
         lastHeight = info.height
 
+        // Strictly lock Display 0 + VirtualDisplay to exact chosen refresh rate (60 Hz Fixo or 120 Hz Fixo)
+        // and auto-disable Adaptive Power Saving so Samsung never bounces 120 <-> 60 Hz during gameplay
+        try {
+            priv.setLockRefreshRate(info.refreshRate)
+        } catch (t: Throwable) {
+            Log.w(TAG, "setLockRefreshRate(${info.refreshRate}) warning: ${t.message}")
+        }
+
         val aoa = UsbAoaTransport(usbManager, accessory, object : UsbAoaTransport.Listener {
             override fun onMouseInput(
                 action: Int, buttons: Int, flags: Int, x: Int, y: Int, vscroll: Int, hscroll: Int
             ) {
+                if (isSwitchingMode) return
                 val cur = activeDisplayInfo ?: return
                 try {
                     shizukuBridge.service?.injectMouseEvent(
@@ -329,6 +480,7 @@ class MirrorForegroundService : Service() {
             }
 
             override fun onKeyInput(action: Int, repeat: Int, androidKeyCode: Int, metaState: Int) {
+                if (isSwitchingMode) return
                 try {
                     shizukuBridge.service?.injectKeyEvent(action, repeat, androidKeyCode, metaState)
                 } catch (_: Throwable) {
@@ -363,6 +515,8 @@ class MirrorForegroundService : Service() {
         })
 
         if (!aoa.open()) {
+            try { priv.setLockRefreshRate(0) } catch (_: Throwable) {}
+            try { priv.restoreNativeDisplay() } catch (_: Throwable) {}
             releaseKeepAwake(priv)
             updateState(active = false, status = "Failed opening USB AOA Bulk endpoints")
             stopForegroundAndSelf()
@@ -370,21 +524,183 @@ class MirrorForegroundService : Service() {
         }
         transport = aoa
 
-        if (!startEncoderAndMirror(priv, info, aoa)) {
-            teardownSession("Failed to initialize Exynos HEVC mirror pipeline")
+        try {
+            priv.setFramePacerEnabled(configuredFramePacer)
+        } catch (_: Throwable) {
+        }
+
+        if (!startEncoderAndMirror(priv, info, aoa, targetMode)) {
+            teardownSession("Failed to initialize Exynos HEVC pipeline")
             return
         }
-        appliedForce16x9 = configuredForce16x9
+        appliedDisplayMode = targetMode
         appliedBitrateMbps = configuredBitrateMbps
+        appliedTargetFps = info.refreshRate
         appliedUseVbr = configuredUseVbr
 
         applyAudioRouteLocked(priv, aoa)
 
         isStreaming.set(true)
-        promoteToForeground(
-            "Mirroring ${info.width}x${info.height} @ ${info.refreshRate}Hz | Audio: $activeAudioLabel"
+        updateActiveNotification(info)
+        if (targetMode == Protocol.DISPLAY_MODE_AOSP_DESKTOP) {
+            if (!configuredPerformanceMode) {
+                startDesktopRecentsWatcher()
+            } else {
+                stopDesktopRecentsWatcher()
+            }
+            if (configuredLockPhoneToApp) {
+                mainHandler.post { bringAppMenuToPhoneDisplay() }
+            }
+        } else {
+            stopDesktopRecentsWatcher()
+        }
+        if (configuredPerformanceMode) {
+            mainHandler.postDelayed({
+                worker.execute {
+                    if (isStreaming.get() && configuredPerformanceMode) {
+                        val rc = try { shizukuBridge.service?.setPhoneScreenPower(false) ?: -1 } catch (_: Throwable) { -1 }
+                        if (rc == 0) {
+                            currentState = currentState.copy(phoneScreenOff = true)
+                        }
+                    }
+                }
+            }, 350L)
+        }
+        Log.i(
+            TAG,
+            "Zero-copy stream ACTIVE (mode=$targetMode, vd=$activeVirtualDisplayId): " +
+                "${info.width}x${info.height}@${info.refreshRate}Hz | Audio=$activeAudioLabel"
         )
-        Log.i(TAG, "Zero-copy mirror ACTIVE: ${info.width}x${info.height}@${info.refreshRate}Hz | Audio=$activeAudioLabel")
+    }
+
+    private fun startDesktopRecentsWatcher() {
+        stopDesktopRecentsWatcher()
+        recentsWatchTask = recentsWatcher.scheduleWithFixedDelay({
+            if (!isStreaming.get() || isSwitchingMode || appliedDisplayMode != Protocol.DISPLAY_MODE_AOSP_DESKTOP) {
+                mainHandler.post { recentsCloseOverlay.hide() }
+                return@scheduleWithFixedDelay
+            }
+            val vdId = activeVirtualDisplayId
+            if (vdId <= Display.DEFAULT_DISPLAY) return@scheduleWithFixedDelay
+            val priv = shizukuBridge.service ?: return@scheduleWithFixedDelay
+            val bounds = try {
+                priv.desktopRecentsBounds
+            } catch (_: Throwable) {
+                null
+            }
+            if (bounds != null && bounds.size >= 5) {
+                val taskId = bounds[0].toLong()
+                val sinceDismiss = SystemClock.uptimeMillis() - lastRecentsDismissMs.get()
+                if (sinceDismiss < 600L && taskId == lastDismissedRecentsTaskId.get()) {
+                    return@scheduleWithFixedDelay
+                }
+                lastDismissedRecentsTaskId.set(taskId)
+                mainHandler.post {
+                    recentsCloseOverlay.show(vdId, bounds[1], bounds[2], bounds[3], bounds[4])
+                }
+            } else {
+                if (recentsCloseOverlay.isShowing) {
+                    mainHandler.post { recentsCloseOverlay.hide() }
+                }
+            }
+        }, 500L, 800L, TimeUnit.MILLISECONDS)
+    }
+
+    private fun stopDesktopRecentsWatcher() {
+        recentsWatchTask?.cancel(false)
+        recentsWatchTask = null
+        mainHandler.post { recentsCloseOverlay.hide() }
+    }
+
+    private fun bringAppMenuToPhoneDisplay() {
+        if (!powerManager.isInteractive) return
+        try {
+            val intent = Intent(this, MainActivity::class.java).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT)
+            }
+            val opts = ActivityOptions.makeBasic()
+                .setLaunchDisplayId(Display.DEFAULT_DISPLAY)
+                .toBundle()
+            startActivity(intent, opts)
+        } catch (t: Throwable) {
+            Log.w(TAG, "bringAppMenuToPhoneDisplay direct warning: ${t.message}")
+        }
+        // Reinforce via uid=2000 shell so Android 14-17 Background Activity Launch rules never block menu lock
+        val component = "$packageName/${MainActivity::class.java.name}"
+        worker.execute {
+            try {
+                shizukuBridge.service?.bringAppMenuToDisplay0(component)
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    private fun prepareDisplayModeAndInfo(
+        priv: IPrivilegedDisplayService,
+        targetMode: Int,
+        previousMode: Int
+    ): DisplayMetricsInfo? {
+        when (targetMode) {
+            Protocol.DISPLAY_MODE_16X9 -> {
+                try {
+                    priv.setAspectMode(true)
+                    Thread.sleep(250)
+                } catch (t: Throwable) {
+                    Log.w(TAG, "Failed enabling SmartView 16:9 mode: ${t.message}")
+                }
+            }
+
+            Protocol.DISPLAY_MODE_AOSP_DESKTOP -> {
+                // Physical screen stays untouched in AOSP Desktop mode
+                if (previousMode == Protocol.DISPLAY_MODE_16X9) {
+                    try {
+                        priv.restoreNativeDisplay()
+                        Thread.sleep(250)
+                    } catch (t: Throwable) {
+                        Log.w(TAG, "Restore native display before AOSP Desktop warning: ${t.message}")
+                    }
+                }
+            }
+
+            else -> {
+                if (previousMode == Protocol.DISPLAY_MODE_16X9) {
+                    try {
+                        priv.setAspectMode(false)
+                        Thread.sleep(250)
+                    } catch (t: Throwable) {
+                        Log.w(TAG, "Restore native display warning: ${t.message}")
+                    }
+                }
+            }
+        }
+
+        val nativeInfo = try {
+            priv.nativeDisplayInfo
+        } catch (t: Throwable) {
+            Log.e(TAG, "Failed to query native display info", t)
+            return null
+        }
+
+        val maxSupportedHz = nativeInfo.refreshRate.coerceAtLeast(60)
+        val lockedHz = if (configuredTargetFps <= 60) 60 else configuredTargetFps.coerceAtMost(maxSupportedHz)
+
+        return if (targetMode == Protocol.DISPLAY_MODE_AOSP_DESKTOP) {
+            DisplayMetricsInfo(
+                AOSP_DESKTOP_WIDTH,
+                AOSP_DESKTOP_HEIGHT,
+                lockedHz,
+                Surface.ROTATION_0,
+                AOSP_DESKTOP_DPI
+            )
+        } else {
+            DisplayMetricsInfo(
+                nativeInfo.width,
+                nativeInfo.height,
+                lockedHz,
+                nativeInfo.rotation,
+                nativeInfo.densityDpi
+            )
+        }
     }
 
     private fun startAudioPipeline(priv: IPrivilegedDisplayService, aoa: UsbAoaTransport) {
@@ -410,7 +726,7 @@ class MirrorForegroundService : Service() {
             activeAudioLabel = "48kHz Studio LPCM"
 
             audioReadThread = Thread({
-                Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
+                Process.setThreadPriority(Process.THREAD_PRIORITY_MORE_FAVORABLE)
                 val inp = FileInputStream(readEnd.fileDescriptor)
                 try {
                     // 1. Read exact 12-byte exd_audio_config_t header from PrivilegedDisplayService
@@ -489,7 +805,8 @@ class MirrorForegroundService : Service() {
     private fun startEncoderAndMirror(
         priv: IPrivilegedDisplayService,
         info: DisplayMetricsInfo,
-        aoa: UsbAoaTransport
+        aoa: UsbAoaTransport,
+        displayMode: Int
     ): Boolean {
         stopEncoderAndMirror(priv)
 
@@ -507,7 +824,7 @@ class MirrorForegroundService : Service() {
             onEncodedFrame = { buf, off, size, isKey, tsNs ->
                 aoa.sendVideoFrame(buf, off, size, isKey, tsNs)
                 val count = encoder?.framesEncoded?.get() ?: 0L
-                if (count % 30L == 0L) {
+                if (count % 240L == 0L) {
                     currentState = currentState.copy(framesSent = count)
                 }
             },
@@ -527,14 +844,33 @@ class MirrorForegroundService : Service() {
 
         aoa.sendVideoConfig(enc.encodedWidth, enc.encodedHeight, info.refreshRate, info.rotation, bitrateBps, null)
 
-        val rc = try {
-            priv.startMirroring(surface, enc.encodedWidth, enc.encodedHeight)
-        } catch (t: Throwable) {
-            Log.e(TAG, "PrivilegedDisplayService.startMirroring threw", t)
-            -1
+        val startedOk: Boolean
+        val statusText: String
+        if (displayMode == Protocol.DISPLAY_MODE_AOSP_DESKTOP) {
+            val vdId = try {
+                priv.startAospDesktop(surface, enc.encodedWidth, enc.encodedHeight, info.densityDpi)
+            } catch (t: Throwable) {
+                Log.e(TAG, "PrivilegedDisplayService.startAospDesktop threw", t)
+                -1
+            }
+            startedOk = (vdId > 0)
+            activeVirtualDisplayId = if (startedOk) vdId else Display.DEFAULT_DISPLAY
+            statusText = "AOSP Desktop ${enc.encodedWidth}x${enc.encodedHeight} @ ${info.refreshRate}Hz (Display #$vdId)"
+        } else {
+            val rc = try {
+                // Pass 0 (unlimited) so VirtualDisplay mirrors every single locked 120.00001 Hz
+                // Display 0 VSync without floating-point cadence skips (measured 300/300 = 119.89 FPS)
+                priv.startMirroring(surface, enc.encodedWidth, enc.encodedHeight, 0)
+            } catch (t: Throwable) {
+                Log.e(TAG, "PrivilegedDisplayService.startMirroring threw", t)
+                -1
+            }
+            startedOk = (rc == 0)
+            activeVirtualDisplayId = Display.DEFAULT_DISPLAY
+            statusText = "Streaming ${enc.encodedWidth}x${enc.encodedHeight} @ ${info.refreshRate}Hz"
         }
 
-        if (rc != 0) {
+        if (!startedOk) {
             surface.release()
             enc.stop()
             return false
@@ -544,11 +880,13 @@ class MirrorForegroundService : Service() {
         encoderSurface = surface
         updateState(
             active = true,
-            status = "Streaming ${enc.encodedWidth}x${enc.encodedHeight} @ ${info.refreshRate}Hz",
+            status = statusText,
             width = enc.encodedWidth,
             height = enc.encodedHeight,
             fps = info.refreshRate,
-            codecName = enc.selectedCodecName
+            codecName = enc.selectedCodecName,
+            displayMode = displayMode,
+            virtualDisplayId = activeVirtualDisplayId
         )
         return true
     }
@@ -605,16 +943,23 @@ class MirrorForegroundService : Service() {
         )
     }
 
+    private fun updateActiveNotification(info: DisplayMetricsInfo) {
+        val prefix = if (appliedDisplayMode == Protocol.DISPLAY_MODE_AOSP_DESKTOP) {
+            "AOSP Desktop"
+        } else {
+            "Mirroring"
+        }
+        promoteToForeground(
+            "$prefix ${info.width}x${info.height} @ ${info.refreshRate}Hz | Audio: $activeAudioLabel"
+        )
+    }
+
     private fun applyLiveAudioRouteOnly() {
         if (!isStreaming.get()) return
         val priv = shizukuBridge.service ?: return
         val aoa = transport ?: return
         applyAudioRouteLocked(priv, aoa)
-        activeDisplayInfo?.let { info ->
-            promoteToForeground(
-                "Mirroring ${info.width}x${info.height} @ ${info.refreshRate}Hz | Audio: $activeAudioLabel"
-            )
-        }
+        activeDisplayInfo?.let { updateActiveNotification(it) }
     }
 
     private fun applyLiveSettingsChange() {
@@ -624,76 +969,121 @@ class MirrorForegroundService : Service() {
 
         applyAudioRouteLocked(priv, aoa)
 
-        val videoChanged = (configuredForce16x9 != appliedForce16x9) ||
+        val videoChanged = (configuredDisplayMode != appliedDisplayMode) ||
             (configuredBitrateMbps != appliedBitrateMbps) ||
+            (configuredTargetFps != appliedTargetFps) ||
             (configuredUseVbr != appliedUseVbr)
 
         if (!videoChanged) {
-            activeDisplayInfo?.let { info ->
-                promoteToForeground(
-                    "Mirroring ${info.width}x${info.height} @ ${info.refreshRate}Hz | Audio: $activeAudioLabel"
-                )
-            }
+            activeDisplayInfo?.let { updateActiveNotification(it) }
             return
         }
 
+        val prevMode = appliedDisplayMode
+        val targetMode = configuredDisplayMode
+
+        isSwitchingMode = true
         try {
-            priv.setAspectMode(configuredForce16x9)
-            Thread.sleep(250)
-        } catch (t: Throwable) {
-            Log.w(TAG, "Live aspect mode switch warning: ${t.message}")
-        }
+            // Stop old virtual display & restore AOSP flags BEFORE changing Display 0 geometry
+            stopEncoderAndMirror(priv)
 
-        val info = try {
-            priv.nativeDisplayInfo
-        } catch (_: Throwable) {
-            return
-        }
-        activeDisplayInfo = info
-        lastWidth = info.width
-        lastHeight = info.height
-        lastRotation = info.rotation
+            val info = prepareDisplayModeAndInfo(priv, targetMode, previousMode = prevMode) ?: return
+            activeDisplayInfo = info
+            lastWidth = info.width
+            lastHeight = info.height
+            lastRotation = info.rotation
 
-        startEncoderAndMirror(priv, info, aoa)
-        appliedForce16x9 = configuredForce16x9
-        appliedBitrateMbps = configuredBitrateMbps
-        appliedUseVbr = configuredUseVbr
-        promoteToForeground(
-            "Mirroring ${info.width}x${info.height} @ ${info.refreshRate}Hz | Audio: $activeAudioLabel"
-        )
+            try {
+                priv.setLockRefreshRate(info.refreshRate)
+                priv.setFramePacerEnabled(configuredFramePacer)
+            } catch (t: Throwable) {
+                Log.w(TAG, "Live setLockRefreshRate(${info.refreshRate}) warning: ${t.message}")
+            }
+
+            val ok = startEncoderAndMirror(priv, info, aoa, targetMode)
+            if (ok) {
+                appliedDisplayMode = targetMode
+                appliedBitrateMbps = configuredBitrateMbps
+                appliedTargetFps = info.refreshRate
+                appliedUseVbr = configuredUseVbr
+                updateActiveNotification(info)
+                if (targetMode == Protocol.DISPLAY_MODE_AOSP_DESKTOP) {
+                    if (!configuredPerformanceMode) {
+                        startDesktopRecentsWatcher()
+                    } else {
+                        stopDesktopRecentsWatcher()
+                    }
+                    if (configuredLockPhoneToApp) {
+                        mainHandler.post { bringAppMenuToPhoneDisplay() }
+                    }
+                } else {
+                    stopDesktopRecentsWatcher()
+                }
+            } else {
+                Log.e(TAG, "Live switch to mode=$targetMode failed; falling back to Native Mirror")
+                configuredDisplayMode = Protocol.DISPLAY_MODE_NATIVE
+                val fallbackInfo = prepareDisplayModeAndInfo(
+                    priv, Protocol.DISPLAY_MODE_NATIVE, previousMode = targetMode
+                ) ?: return
+                activeDisplayInfo = fallbackInfo
+                lastWidth = fallbackInfo.width
+                lastHeight = fallbackInfo.height
+                lastRotation = fallbackInfo.rotation
+                if (startEncoderAndMirror(priv, fallbackInfo, aoa, Protocol.DISPLAY_MODE_NATIVE)) {
+                    appliedDisplayMode = Protocol.DISPLAY_MODE_NATIVE
+                    appliedBitrateMbps = configuredBitrateMbps
+                    appliedTargetFps = fallbackInfo.refreshRate
+                    appliedUseVbr = configuredUseVbr
+                    updateActiveNotification(fallbackInfo)
+                }
+            }
+        } finally {
+            isSwitchingMode = false
+        }
     }
 
     private fun checkOrientationChange() {
-        if (!isStreaming.get()) return
+        // Independent AOSP Desktop stays locked 1920x1080 landscape even when rotating physical phone
+        if (!isStreaming.get() || appliedDisplayMode == Protocol.DISPLAY_MODE_AOSP_DESKTOP) return
         val priv = shizukuBridge.service ?: return
         val aoa = transport ?: return
 
-        val info = try {
+        val nativeInfo = try {
             priv.nativeDisplayInfo
         } catch (_: Throwable) {
             return
         }
 
-        if (info.width == lastWidth && info.height == lastHeight && info.rotation == lastRotation) {
+        if (nativeInfo.width == lastWidth && nativeInfo.height == lastHeight && nativeInfo.rotation == lastRotation) {
             return
         }
+
+        val maxSupportedHz = nativeInfo.refreshRate.coerceAtLeast(60)
+        val lockedHz = if (configuredTargetFps <= 60) 60 else configuredTargetFps.coerceAtMost(maxSupportedHz)
+        val info = DisplayMetricsInfo(
+            nativeInfo.width,
+            nativeInfo.height,
+            lockedHz,
+            nativeInfo.rotation,
+            nativeInfo.densityDpi
+        )
 
         activeDisplayInfo = info
         lastWidth = info.width
         lastHeight = info.height
         lastRotation = info.rotation
 
-        startEncoderAndMirror(priv, info, aoa)
-        promoteToForeground(
-            "Mirroring ${info.width}x${info.height} @ ${info.refreshRate}Hz | Audio: $activeAudioLabel"
-        )
+        startEncoderAndMirror(priv, info, aoa, appliedDisplayMode)
+        updateActiveNotification(info)
     }
 
     private fun stopEncoderAndMirror(priv: IPrivilegedDisplayService?) {
+        stopDesktopRecentsWatcher()
         try {
             priv?.stopMirroring()
         } catch (_: Throwable) {
         }
+        activeVirtualDisplayId = Display.DEFAULT_DISPLAY
         encoder?.stop()
         encoder = null
         encoderSurface?.release()
@@ -709,6 +1099,14 @@ class MirrorForegroundService : Service() {
         } catch (_: Throwable) {
         }
         stopEncoderAndMirror(priv)
+        try {
+            priv?.setPhoneScreenPower(true)
+        } catch (_: Throwable) {
+        }
+        try {
+            priv?.setLockRefreshRate(0)
+        } catch (_: Throwable) {
+        }
         try {
             priv?.restoreNativeDisplay()
         } catch (_: Throwable) {
@@ -738,7 +1136,9 @@ class MirrorForegroundService : Service() {
         width: Int = 0,
         height: Int = 0,
         fps: Int = 0,
-        codecName: String = ""
+        codecName: String = "",
+        displayMode: Int = configuredDisplayMode,
+        virtualDisplayId: Int = activeVirtualDisplayId
     ) {
         currentState = StreamTelemetry(
             active = active,
@@ -748,13 +1148,18 @@ class MirrorForegroundService : Service() {
             fps = fps,
             bitrateMbps = configuredBitrateMbps,
             useVbr = configuredUseVbr,
-            force16x9 = configuredForce16x9,
+            displayMode = displayMode,
+            virtualDisplayId = virtualDisplayId,
             audioRoute = configuredAudioRoute,
             audioActive = audioPipeRunning.get(),
             audioLabel = activeAudioLabel,
             codecName = codecName,
             framesSent = encoder?.framesEncoded?.get() ?: 0L,
-            benchmarkVisible = benchmarkOverlay.isShowing
+            benchmarkVisible = benchmarkOverlay.isShowing,
+            phoneScreenOff = if (active) currentState.phoneScreenOff else false,
+            lockPhoneToApp = configuredLockPhoneToApp,
+            performanceMode = configuredPerformanceMode,
+            framePacerEnabled = configuredFramePacer
         )
     }
 
@@ -794,7 +1199,7 @@ class MirrorForegroundService : Service() {
 
         val notif = Notification.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_launcher_foreground)
-            .setContentTitle("Exynos Xclipse USB Display")
+            .setContentTitle("Exynos USB Video")
             .setContentText(text)
             .setOngoing(true)
             .setContentIntent(openIntent)
@@ -802,11 +1207,7 @@ class MirrorForegroundService : Service() {
             .addAction(Notification.Action.Builder(null, "Stop", stopIntent).build())
             .build()
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)
-        } else {
-            startForeground(NOTIF_ID, notif)
-        }
+        startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)
     }
 
     override fun onDestroy() {
@@ -814,7 +1215,9 @@ class MirrorForegroundService : Service() {
         try { displayManager.unregisterDisplayListener(displayListener) } catch (_: Throwable) {}
         teardownPipelineOnly()
         benchmarkOverlay.hide()
+        recentsCloseOverlay.hide()
         shizukuBridge.unbind()
+        recentsWatcher.shutdownNow()
         worker.shutdownNow()
         super.onDestroy()
     }

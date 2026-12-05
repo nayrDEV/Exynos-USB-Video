@@ -508,7 +508,8 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                     return 0;
                 }
             }
-            /* Fall through to input forwarder for F11 / RightCtrl hotkeys */
+            /* fall through */
+        default:
             if (app && app->inp) {
                 bool tog_fs = false, do_quit = false;
                 if (win_input_handle_msg(app->inp, msg, wp, lp, &tog_fs, &do_quit)) {
@@ -523,17 +524,6 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             if (app) atomic_store(&app->quit, true);
             PostQuitMessage(0);
             return 0;
-
-        default:
-            if (app && app->inp) {
-                bool tog_fs = false, do_quit = false;
-                if (win_input_handle_msg(app->inp, msg, wp, lp, &tog_fs, &do_quit)) {
-                    if (tog_fs) toggle_fullscreen(app);
-                    if (do_quit) DestroyWindow(hwnd);
-                    return 0;
-                }
-            }
-            return DefWindowProcW(hwnd, msg, wp, lp);
     }
 }
 
@@ -612,11 +602,12 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR lpCmdLine, int nCmdSh
     InitializeCriticalSection(&app.ui_cs);
     g_app = &app;
 
+    int exit_code = 1;
+    HANDLE usb_thr = NULL;
+
     if (libusb_init(&app.usb_ctx) != 0) {
         MessageBoxW(NULL, L"Failed to initialize libusb-1.0.", L"Exynos USB Video", MB_ICONERROR);
-        DeleteCriticalSection(&app.ui_cs);
-        timeEndPeriod(1);
-        return 1;
+        goto cleanup;
     }
 
     WNDCLASSEXW wc;
@@ -643,10 +634,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR lpCmdLine, int nCmdSh
         NULL, NULL, hInst, NULL
     );
     if (!app.hwnd) {
-        libusb_exit(app.usb_ctx);
-        DeleteCriticalSection(&app.ui_cs);
-        timeEndPeriod(1);
-        return 1;
+        goto cleanup;
     }
 
     ShowWindow(app.hwnd, nCmdShow);
@@ -657,11 +645,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR lpCmdLine, int nCmdSh
         MessageBoxW(app.hwnd,
                     L"Failed to initialize video decoder.",
                     L"Exynos USB Video", MB_ICONERROR);
-        DestroyWindow(app.hwnd);
-        libusb_exit(app.usb_ctx);
-        DeleteCriticalSection(&app.ui_cs);
-        timeEndPeriod(1);
-        return 1;
+        goto cleanup;
     }
 
     app.aud = win_audio_create(cfg.verbose);
@@ -671,25 +655,27 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR lpCmdLine, int nCmdSh
     }
 
     InvalidateRect(app.hwnd, NULL, FALSE);
-    HANDLE usb_thr = CreateThread(NULL, 0, usb_session_thread, &app, 0, NULL);
+    usb_thr = CreateThread(NULL, 0, usb_session_thread, &app, 0, NULL);
 
     MSG msg;
     while (GetMessageW(&msg, NULL, 0, 0) > 0) {
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
+    exit_code = 0;
 
+cleanup:
     atomic_store(&app.quit, true);
     if (usb_thr) {
         WaitForSingleObject(usb_thr, 3000);
         CloseHandle(usb_thr);
     }
-
-    win_input_destroy(app.inp);
-    win_audio_destroy(app.aud);
-    win_decoder_destroy(app.dec);
-    libusb_exit(app.usb_ctx);
+    if (app.inp) win_input_destroy(app.inp);
+    if (app.aud) win_audio_destroy(app.aud);
+    if (app.dec) win_decoder_destroy(app.dec);
+    if (app.hwnd && IsWindow(app.hwnd)) DestroyWindow(app.hwnd);
+    if (app.usb_ctx) libusb_exit(app.usb_ctx);
     DeleteCriticalSection(&app.ui_cs);
     timeEndPeriod(1);
-    return 0;
+    return exit_code;
 }

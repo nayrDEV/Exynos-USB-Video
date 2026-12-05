@@ -11,9 +11,12 @@ import java.io.FileOutputStream
 import java.io.IOException
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.ArrayDeque
 import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.withLock
 
 /**
  * Bidirectional raw USB Bulk transport over Android Open Accessory 2.0 (ParcelFileDescriptor).
@@ -40,10 +43,11 @@ class UsbAoaTransport(
         fun onDisconnected(reason: String)
     }
 
-    private class TxPacket(initialCap: Int, val isAudioSlot: Boolean = false) {
+    internal class TxPacket(initialCap: Int, val isAudioSlot: Boolean = false) {
         var data: ByteArray = ByteArray(initialCap)
         var length: Int = 0
         var isControl: Boolean = false
+        var isKeyframe: Boolean = false
 
         fun ensureCapacity(needed: Int) {
             if (needed > data.size) {
@@ -53,13 +57,130 @@ class UsbAoaTransport(
         }
     }
 
+    /**
+     * Strictly isolated zero-GC video/audio slot pool & dual-priority TX queue.
+     * Guarantees under USB 2.0 saturation:
+     *   - Control & Audio packets ALWAYS preempt queued video frames so 100-120 Mbps bursts
+     *     never starve 5ms studio audio chunks (eliminates audio crackles/underruns).
+     *   - Video saturation ONLY reclaims oldest queued video slots in O(1) (never touches audio/control!).
+     *   - Video slots ALWAYS return to videoFreePool; audio/control slots ALWAYS return to audioFreePool.
+     */
+    internal class TxPoolQueue(
+        val videoSlots: Int = VIDEO_POOL_SLOTS,
+        val audioSlots: Int = AUDIO_POOL_SLOTS,
+        initialVideoCap: Int = INITIAL_VIDEO_CAP,
+        initialAudioCap: Int = INITIAL_AUDIO_CAP
+    ) {
+        val videoFreePool = ArrayBlockingQueue<TxPacket>(videoSlots)
+        val audioFreePool = ArrayBlockingQueue<TxPacket>(audioSlots)
+
+        private val qLock = ReentrantLock()
+        private val qNotEmpty = qLock.newCondition()
+        private val priorityQueue = ArrayDeque<TxPacket>(audioSlots + 8)
+        private val videoQueue = ArrayDeque<TxPacket>(videoSlots + 2)
+
+        init {
+            repeat(videoSlots) {
+                videoFreePool.offer(TxPacket(initialVideoCap, isAudioSlot = false))
+            }
+            repeat(audioSlots) {
+                audioFreePool.offer(TxPacket(initialAudioCap, isAudioSlot = true))
+            }
+        }
+
+        fun acquireVideoSlotOrReclaim(): Pair<TxPacket?, Boolean> {
+            val fresh = videoFreePool.poll()
+            if (fresh != null) return fresh to false
+            val reclaimed = reclaimOldestVideoSlot()
+            return reclaimed to true
+        }
+
+        fun reclaimOldestVideoSlot(): TxPacket? = qLock.withLock {
+            // Prefer evicting oldest non-keyframe (P-frame) so queued IDR keyframes are preserved
+            val iter = videoQueue.iterator()
+            while (iter.hasNext()) {
+                val cand = iter.next()
+                if (!cand.isKeyframe) {
+                    iter.remove()
+                    return@withLock cand
+                }
+            }
+            videoQueue.pollFirst()
+        }
+
+        fun acquireAudioSlot(): TxPacket? = audioFreePool.poll()
+
+        fun acquireControlSlot(minCap: Int): TxPacket =
+            audioFreePool.poll() ?: TxPacket(minCap, isAudioSlot = true)
+
+        fun offerVideoOrAudio(pkt: TxPacket): Boolean {
+            qLock.withLock {
+                if (pkt.isAudioSlot || pkt.isControl) {
+                    priorityQueue.addLast(pkt)
+                } else {
+                    videoQueue.addLast(pkt)
+                }
+                qNotEmpty.signal()
+            }
+            return true
+        }
+
+        fun offerControl(pkt: TxPacket): Boolean {
+            qLock.withLock {
+                priorityQueue.addLast(pkt)
+                qNotEmpty.signal()
+            }
+            return true
+        }
+
+        fun takeNext(): TxPacket = qLock.withLock {
+            while (priorityQueue.isEmpty() && videoQueue.isEmpty()) {
+                qNotEmpty.await()
+            }
+            // Strict priority: always drain tiny control & 5ms audio packets before next video frame
+            priorityQueue.pollFirst() ?: videoQueue.removeFirst()
+        }
+
+        fun pollNextNonBlocking(): TxPacket? = qLock.withLock {
+            priorityQueue.pollFirst() ?: videoQueue.pollFirst()
+        }
+
+        fun isQueueEmpty(): Boolean = qLock.withLock {
+            priorityQueue.isEmpty() && videoQueue.isEmpty()
+        }
+
+        fun releaseSlot(pkt: TxPacket) {
+            if (pkt.isAudioSlot) {
+                audioFreePool.offer(pkt)
+            } else {
+                videoFreePool.offer(pkt)
+            }
+        }
+
+        /**
+         * Drops all queued stale video P-frames immediately when entering IDR recovery,
+         * freeing slots and emptying the USB wire so the upcoming clean IDR never triggers an IDR storm.
+         */
+        fun clearQueuedVideoFrames() {
+            qLock.withLock {
+                while (videoQueue.isNotEmpty()) {
+                    val stale = videoQueue.removeFirst()
+                    videoFreePool.offer(stale)
+                }
+            }
+        }
+    }
+
     companion object {
         private const val TAG = "UsbAoaTransport"
-        private const val VIDEO_POOL_SLOTS = 6
-        private const val AUDIO_POOL_SLOTS = 16
-        private const val INITIAL_VIDEO_CAP = 384 * 1024
-        private const val INITIAL_AUDIO_CAP = 8192
+        // Short TX video ring (1 frame on USB wire + max 3 staged): eliminates +80-130ms FIFO lag
+        // while still absorbing a single 120 Mbps IDR keyframe (~20ms on USB 2.0) without IDR storms
+        internal const val VIDEO_POOL_SLOTS = 4
+        internal const val AUDIO_POOL_SLOTS = 16
+        internal const val INITIAL_VIDEO_CAP = 384 * 1024
+        internal const val INITIAL_AUDIO_CAP = 8192
         private const val USB_HS_MAX_PKT = 512
+        private const val IDR_REQ_COOLDOWN_MS = 350L
     }
 
     private var pfd: ParcelFileDescriptor? = null
@@ -71,20 +192,11 @@ class UsbAoaTransport(
     private val running = AtomicBoolean(false)
     private val txSeq = AtomicInteger(0)
     private val needIdrSync = AtomicBoolean(false)
+    @Volatile
+    private var lastIdrReqMs: Long = 0L
 
-    // Separate video & audio zero-GC pools feeding the single USB Bulk IN writer thread
-    private val freePool = ArrayBlockingQueue<TxPacket>(VIDEO_POOL_SLOTS)
-    private val audioFreePool = ArrayBlockingQueue<TxPacket>(AUDIO_POOL_SLOTS)
-    private val txQueue = ArrayBlockingQueue<TxPacket>(VIDEO_POOL_SLOTS + AUDIO_POOL_SLOTS + 4)
-
-    init {
-        repeat(VIDEO_POOL_SLOTS) {
-            freePool.offer(TxPacket(INITIAL_VIDEO_CAP, isAudioSlot = false))
-        }
-        repeat(AUDIO_POOL_SLOTS) {
-            audioFreePool.offer(TxPacket(INITIAL_AUDIO_CAP, isAudioSlot = true))
-        }
-    }
+    // Strictly isolated video & audio zero-GC pools feeding the single USB Bulk IN writer thread
+    private val pool = TxPoolQueue()
 
     fun open(): Boolean {
         val opened = usbManager.openAccessory(accessory)
@@ -151,26 +263,16 @@ class UsbAoaTransport(
             needIdrSync.set(false)
         }
 
-        var slot = freePool.poll()
+        val (slot, saturated) = pool.acquireVideoSlotOrReclaim()
         if (slot == null) {
-            // Queue saturated: drop oldest non-control video frame & trigger clean IDR recovery
-            val dropped = txQueue.poll()
-            if (dropped != null && !dropped.isControl) {
-                slot = dropped
-                if (!isKeyframe) {
-                    needIdrSync.set(true)
-                    listener.onIdrRequested()
-                    freePool.offer(slot)
-                    return
-                }
-            } else {
-                if (dropped != null) {
-                    txQueue.offer(dropped)
-                }
-                needIdrSync.set(true)
-                listener.onIdrRequested()
-                return
-            }
+            enterIdrRecovery()
+            return
+        }
+        if (saturated && !isKeyframe) {
+            // Dropped a queued video P-frame: return slot, flush stale P-frames, and request throttled IDR
+            pool.releaseSlot(slot)
+            enterIdrRecovery()
+            return
         }
 
         // Pad 1 Annex-B trailing_zero_8bits byte if exact multiple of 512B to guarantee USB 2.0 short packet
@@ -180,11 +282,12 @@ class UsbAoaTransport(
 
         slot.ensureCapacity(total)
         slot.isControl = false
+        slot.isKeyframe = isKeyframe
         slot.length = total
 
-        val seq = txSeq.incrementAndGet()
         val flags = if (isKeyframe) Protocol.FLAG_KEYFRAME else Protocol.FLAG_NONE
-        Protocol.writeHeader(slot.data, 0, Protocol.PKT_VIDEO_FRAME, flags, seq, payloadLen, timestampNs)
+        // Sequence is stamped exclusively on the single USB TX thread right before write()
+        Protocol.writeHeader(slot.data, 0, Protocol.PKT_VIDEO_FRAME, flags, 0, payloadLen, timestampNs)
 
         src.position(offset)
         src.limit(offset + size)
@@ -193,9 +296,17 @@ class UsbAoaTransport(
             slot.data[Protocol.HEADER_SIZE + size] = 0
         }
 
-        if (!txQueue.offer(slot)) {
-            freePool.offer(slot)
-            needIdrSync.set(true)
+        if (!pool.offerVideoOrAudio(slot)) {
+            enterIdrRecovery()
+        }
+    }
+
+    private fun enterIdrRecovery() {
+        needIdrSync.set(true)
+        pool.clearQueuedVideoFrames()
+        val now = SystemClock.uptimeMillis()
+        if (now - lastIdrReqMs >= IDR_REQ_COOLDOWN_MS) {
+            lastIdrReqMs = now
             listener.onIdrRequested()
         }
     }
@@ -214,27 +325,17 @@ class UsbAoaTransport(
      */
     fun sendAudioFrame(pcm: ByteArray, offset: Int, size: Int, timestampNs: Long) {
         if (!running.get() || size <= 0) return
-        val slot = audioFreePool.poll() ?: return // Drop silently if USB momentarily stalled
+        val slot = pool.acquireAudioSlot() ?: return // Drop silently if USB momentarily stalled
         val total = Protocol.HEADER_SIZE + size
         slot.ensureCapacity(total)
         slot.isControl = false
+        slot.isKeyframe = false
         slot.length = total
 
-        val seq = txSeq.incrementAndGet()
-        Protocol.writeHeader(slot.data, 0, Protocol.PKT_AUDIO_FRAME, Protocol.FLAG_NONE, seq, size, timestampNs)
+        Protocol.writeHeader(slot.data, 0, Protocol.PKT_AUDIO_FRAME, Protocol.FLAG_NONE, 0, size, timestampNs)
         System.arraycopy(pcm, offset, slot.data, Protocol.HEADER_SIZE, size)
 
-        if (!txQueue.offer(slot)) {
-            audioFreePool.offer(slot)
-        }
-    }
-
-    private fun releaseSlot(pkt: TxPacket) {
-        if (pkt.isAudioSlot) {
-            audioFreePool.offer(pkt)
-        } else {
-            freePool.offer(pkt)
-        }
+        pool.offerVideoOrAudio(slot)
     }
 
     private fun enqueueControlPacket(
@@ -244,39 +345,38 @@ class UsbAoaTransport(
         timestampNs: Long
     ) {
         if (!running.get()) return
-        val slot = audioFreePool.poll() ?: TxPacket(Protocol.HEADER_SIZE + payload.size, isAudioSlot = true)
         val total = Protocol.HEADER_SIZE + payload.size
+        val slot = pool.acquireControlSlot(total)
         slot.ensureCapacity(total)
         slot.isControl = true
         slot.length = total
 
-        val seq = txSeq.incrementAndGet()
-        Protocol.writeHeader(slot.data, 0, type, flags, seq, payload.size, timestampNs)
+        Protocol.writeHeader(slot.data, 0, type, flags, 0, payload.size, timestampNs)
         if (payload.isNotEmpty()) {
             System.arraycopy(payload, 0, slot.data, Protocol.HEADER_SIZE, payload.size)
         }
 
-        if (!txQueue.offer(slot)) {
-            txQueue.poll()?.let { releaseSlot(it) }
-            txQueue.offer(slot)
-        }
+        pool.offerControl(slot)
     }
 
     private fun runTxLoop() {
-        Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_DISPLAY)
+        Process.setThreadPriority(Process.THREAD_PRIORITY_MORE_FAVORABLE)
         val out = outputStream ?: return
 
         try {
             while (running.get()) {
-                val pkt = txQueue.take()
+                val pkt = pool.takeNext()
                 if (!running.get()) {
-                    releaseSlot(pkt)
+                    pool.releaseSlot(pkt)
                     break
                 }
                 try {
+                    // Single-thread monotonic wire sequence prevents false PC IDR storms when
+                    // 200Hz audio + 120Hz video + control threads enqueue concurrently.
+                    Protocol.patchSeq(pkt.data, txSeq.incrementAndGet(), 0)
                     out.write(pkt.data, 0, pkt.length)
                 } finally {
-                    releaseSlot(pkt)
+                    pool.releaseSlot(pkt)
                 }
             }
         } catch (_: InterruptedException) {
@@ -289,7 +389,7 @@ class UsbAoaTransport(
     }
 
     private fun runRxLoop() {
-        Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_DISPLAY)
+        Process.setThreadPriority(Process.THREAD_PRIORITY_MORE_FAVORABLE)
         val inp = inputStream ?: return
         val raw = ByteArray(16384)
         val hdrBuf = ByteArray(Protocol.HEADER_SIZE)
