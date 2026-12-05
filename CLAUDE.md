@@ -10,10 +10,11 @@ Guia técnico completo, mapa de arquitetura, comandos de build/teste e regras in
 
 - **Dispositivo de referência:** Samsung Galaxy A55 (`SM-A556E`, Exynos 1480 / Xclipse 530, Android 17 / API 37 / One UI 9.0).
 - **Zero-Root:** Privilégios `uid=2000 (shell)` obtidos via **Shizuku UserService** (`PrivilegedDisplayService`), sem necessidade de desbloquear bootloader ou root.
-- **Qualidade máxima:** Vídeo **HEVC (H.265) 120 Mbps VBR (padrão)** com hardware MFC (`c2.exynos.hevc.encoder`), `QP Clamp` (`I<=20 / P<=22`), `High Tier 5.1`, `0 B-frames`, até **120 FPS reais** + áudio **48 kHz 32-bit Float Stereo LPCM** (~3,07 Mbps sem compressão, 0 ms de codec).
-- **Receptores PC:** C11 puro sem bloat:
-  - **Linux (`AppImage` x86_64):** `libusb-1.0` + FFmpeg VA-API + OpenGL/EGL DMA-BUF zero-copy + SDL2 (Wayland/X11) + PipeWire/PulseAudio.
-  - **Windows (`exe` x64 estático, zero DLLs externas, Win7 SP1+):** Win32 + `libusb` + FFmpeg HEVC + cascata `D3D11 -> D3D9Ex -> GDI` + WASAPI/WaveOut + Gamepad HID via AOA.
+- **Qualidade máxima (`v0.4.0`):** Vídeo **HEVC (H.265) 120 Mbps VBR (padrão)** com hardware MFC (`c2.exynos.hevc.encoder`), `QP Clamp` (`I<=20 / P<=22`), `High Tier 5.1`, `0 B-frames`, Exynos vendor tuning (`disable-dfr=1`, `ref-pframes=1`, `weighted-prediction=0`; **NUNCA** usar `llwfd-mode=1` pois trava entrada `Surface` em 0 frames!), até **120 FPS reais** + áudio **48 kHz LPCM** (`32-bit Float` 3,07 Mbps normal / `16-bit` 1,54 Mbps no Modo Performance + silence-skip zero-packet).
+- **Transporte USB AOA 2.0 (Caminho A):** `UsbAoaTransport.kt` usa pool off-heap `DirectByteBuffer` + `android.system.Os.write()` direto no `f_accessory` (sem fatiamento de 8 KiB do `FileOutputStream`), e os receptores PC usam `12 × 32 KiB` Bulk IN + fast-path single-URB zero-copy + pool pré-alocado de Bulk OUT + pool zero-alloc `AVBufferRef`. *(Caminho B — USB NCM `280–335 Mbps` — documentado em `acoes/roadmap-transporte-ncm.md`.)*
+- **Receptores PC (sem encaminhamento de mouse/touch pelo PC — zero polling/IPC; teclado PC leve orientado a eventos + Gamepad HID passivo):**
+  - **Linux (`AppImage` x86_64):** `libusb-1.0` + FFmpeg VA-API + cache `VASurfaceID → EGLImageKHR` DMA-BUF + Wayland `wp_tearing_control_v1` (ASYNC) + SDL2 + PipeWire/PulseAudio (**`Host 0,44 ms` / `swap 0,12 ms`** medido!).
+  - **Windows (`exe` x64 estático, zero DLLs externas, Win7 SP1+):** Win32 + `libusb` + FFmpeg HEVC + `SetMaximumFrameLatency(1)` + `IDXGISwapChain2` waitable + cache `ID3D11VideoProcessorInputView` + cascata `D3D11 -> D3D9Ex -> GDI` + WinMM + XInput HID.
 
 ---
 

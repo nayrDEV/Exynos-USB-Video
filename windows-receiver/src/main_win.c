@@ -189,7 +189,7 @@ static void paint_status_dashboard(HWND hwnd, HDC hdc, const RECT *client, win_a
     HFONT old_f = (HFONT)SelectObject(hdc, f_title);
     SetTextColor(hdc, RGB(248, 250, 252));
     RECT r_title = { pad_x, y, w - pad_x, y + 40 };
-    DrawTextW(hdc, L"Exynos USB Video v0.2.0 — Windows Receiver", -1, &r_title, DT_LEFT | DT_SINGLELINE);
+    DrawTextW(hdc, L"Exynos USB Video v0.4.0 — Windows Receiver", -1, &r_title, DT_LEFT | DT_SINGLELINE);
     y += 42;
 
     SelectObject(hdc, f_body);
@@ -343,6 +343,17 @@ static void on_usb_packet(const exd_packet_header_t *hdr,
             win_audio_push_pcm(app->aud, payload, hdr->payload_len);
             break;
         }
+        case EXD_PKT_HEARTBEAT_ACK: {
+            if (hdr->payload_len >= sizeof(uint64_t) && payload) {
+                uint64_t sent_ns = 0;
+                memcpy(&sent_ns, payload, sizeof(sent_ns));
+                if (host_rx_ns > sent_ns) {
+                    double rtt_ms = (double)(host_rx_ns - sent_ns) / 1e6;
+                    win_decoder_note_usb_rtt(app->dec, rtt_ms);
+                }
+            }
+            break;
+        }
         default:
             break;
     }
@@ -388,7 +399,7 @@ static DWORD WINAPI usb_session_thread(LPVOID arg) {
                 app->popup_shown_vidpid = 0;
                 update_ui_status(app, UI_STATE_WAITING, &diag);
                 post_title(app->hwnd,
-                           L"Exynos USB Video v0.2.0 (Win7+) — Aguardando Samsung Galaxy (USB AOA)...");
+                           L"Exynos USB Video v0.4.0 (Win7+) — Aguardando Samsung Galaxy (USB AOA)...");
             }
 
             if (!app->cfg.wait_for_device) {
@@ -529,12 +540,11 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 
 static void show_help_dialog_or_stdout(void) {
     const char *help =
-        "ExynosXclipseReceiver.exe v0.2.0 — USB 2.0 AOA Display + Studio Lossless Audio (Windows 7+)\n\n"
+        "ExynosXclipseReceiver.exe v0.4.0 — USB 2.0 AOA Display + Studio Lossless Audio (Windows 7+)\n\n"
         "Options:\n"
         "  -f, --fullscreen        Start borderless fullscreen\n"
         "  -n, --no-wait           Exit if no Samsung/AOA phone is connected\n"
         "  -s, --vsync             Enable VSync (default OFF for lowest latency)\n"
-        "  -t, --touch-mouse       Inject clicks as touchscreen instead of mouse\n"
         "  -b, --benchmark         Enable glass-to-glass latency overlay on connect\n"
         "      --sw-decode         Force multi-core SSE4/AVX CPU HEVC decode\n"
         "      --d3d9              Force Direct3D 9Ex renderer (Win7 / legacy GPUs like HD 5450)\n"
@@ -546,7 +556,6 @@ static void show_help_dialog_or_stdout(void) {
         "  F11 or RightCtrl+F      Toggle Fullscreen\n"
         "  RightCtrl+B             Toggle Latency Benchmark HUD on phone\n"
         "  RightCtrl+R             Request immediate HEVC IDR keyframe\n"
-        "  RightCtrl+T             Toggle Mouse vs Touchscreen injection\n"
         "  RightCtrl+Q             Disconnect & Quit\n";
     if (AttachConsole(ATTACH_PARENT_PROCESS)) {
         FILE *fp = NULL;
@@ -554,7 +563,7 @@ static void show_help_dialog_or_stdout(void) {
         fputs(help, stdout);
         fflush(stdout);
     } else {
-        MessageBoxA(NULL, help, "Exynos USB Video v0.2.0 (Win7–Win11)", MB_OK | MB_ICONINFORMATION);
+        MessageBoxA(NULL, help, "Exynos USB Video v0.4.0 (Win7–Win11)", MB_OK | MB_ICONINFORMATION);
     }
 }
 
@@ -576,7 +585,6 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR lpCmdLine, int nCmdSh
         if (strcmp(a, "-f") == 0 || strcmp(a, "--fullscreen") == 0) cfg.fullscreen = true;
         else if (strcmp(a, "-n") == 0 || strcmp(a, "--no-wait") == 0) cfg.wait_for_device = false;
         else if (strcmp(a, "-s") == 0 || strcmp(a, "--vsync") == 0) cfg.vsync = true;
-        else if (strcmp(a, "-t") == 0 || strcmp(a, "--touch-mouse") == 0) cfg.touch_mouse = true;
         else if (strcmp(a, "-b") == 0 || strcmp(a, "--benchmark") == 0) cfg.benchmark_on_start = true;
         else if (strcmp(a, "--sw-decode") == 0) cfg.force_sw_decode = true;
         else if (strcmp(a, "--d3d9") == 0) cfg.force_d3d9 = true;
@@ -627,7 +635,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR lpCmdLine, int nCmdSh
 
     app.hwnd = CreateWindowExW(
         0, wc.lpszClassName,
-        L"Exynos USB Video v0.2.0 (Win7+) — Aguardando Samsung Galaxy (USB AOA)...",
+        L"Exynos USB Video v0.4.0 (Win7+) — Aguardando Samsung Galaxy (USB AOA)...",
         WS_OVERLAPPEDWINDOW,
         CW_USEDEFAULT, CW_USEDEFAULT,
         wr.right - wr.left, wr.bottom - wr.top,

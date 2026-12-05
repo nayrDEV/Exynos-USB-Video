@@ -9,19 +9,18 @@
 
 #include <SDL2/SDL.h>
 
+/*
+ * Ultra-lightweight Linux input handler (v0.4.0):
+ *   - PC Mouse & Touch forwarding REMOVED (zero motion polling, zero Bulk OUT churn,
+ *     zero Android Binder IPC overhead; phone mice/gamepads connect natively via BT/USB).
+ *   - Event-driven PC Keyboard (0 packets/s when idle) + local window hotkeys.
+ *   - Passive AOA 2.0 Kernel HID Gamepad (only active when a PC controller is attached).
+ */
 struct exd_input {
     exd_config_t      cfg;
     exd_aoa_device_t *aoa_dev;
     exd_usb_stream_t *stream;
     exd_decoder_t    *dec;
-
-    bool              touch_mouse;
-    uint8_t           mouse_buttons;
-    bool              has_deferred_motion;
-    uint8_t           deferred_act;
-    int               deferred_x;
-    int               deferred_y;
-    uint64_t          last_motion_tx_ns;
 
     /* Active SDL GameController -> AOA 2.0 native kernel HID Gamepad */
     SDL_GameController       *pad;
@@ -96,41 +95,6 @@ static uint32_t sdl_mod_to_android_meta(uint16_t mod) {
     return m;
 }
 
-static uint8_t sdl_button_to_mask(uint8_t sdl_btn) {
-    switch (sdl_btn) {
-        case SDL_BUTTON_LEFT:   return EXD_MOUSE_BTN_LEFT;
-        case SDL_BUTTON_RIGHT:  return EXD_MOUSE_BTN_RIGHT;
-        case SDL_BUTTON_MIDDLE: return EXD_MOUSE_BTN_MIDDLE;
-        case SDL_BUTTON_X1:     return EXD_MOUSE_BTN_BACK;
-        case SDL_BUTTON_X2:     return EXD_MOUSE_BTN_FORWARD;
-        default:                return 0;
-    }
-}
-
-static void send_mouse_pkt(exd_input_t *inp,
-                           uint8_t action,
-                           int wx,
-                           int wy,
-                           int32_t vscroll,
-                           int32_t hscroll) {
-    if (!inp->stream || !inp->dec) return;
-    exd_viewport_t vp;
-    decoder_get_viewport(inp->dec, &vp);
-    int32_t nx = 0, ny = 0;
-    if (!exd_map_viewport_norm(&vp, wx, wy, &nx, &ny)) {
-        return;
-    }
-    exd_hid_mouse_t pkt;
-    pkt.action  = action;
-    pkt.buttons = inp->mouse_buttons;
-    pkt.flags   = (uint16_t)(EXD_MOUSE_FLAG_ABS | (inp->touch_mouse ? EXD_MOUSE_FLAG_TOUCH : 0u));
-    pkt.x       = nx;
-    pkt.y       = ny;
-    pkt.vscroll = vscroll;
-    pkt.hscroll = hscroll;
-    usb_stream_send_packet(inp->stream, EXD_PKT_HID_MOUSE, EXD_FLAG_NONE, &pkt, sizeof(pkt));
-}
-
 static void refresh_and_send_gamepad(exd_input_t *inp) {
     if (!inp->pad || !inp->aoa_dev || !inp->aoa_dev->gamepad_hid_registered) {
         return;
@@ -140,7 +104,6 @@ static void refresh_and_send_gamepad(exd_input_t *inp) {
     memset(&r, 0, sizeof(r));
 
     uint16_t b = 0;
-    /* Mapping aligned with Android Generic.kl BTN_A..BTN_THUMBR */
     if (SDL_GameControllerGetButton(inp->pad, SDL_CONTROLLER_BUTTON_A))             b |= (1u << 0);
     if (SDL_GameControllerGetButton(inp->pad, SDL_CONTROLLER_BUTTON_B))             b |= (1u << 1);
     if (SDL_GameControllerGetButton(inp->pad, SDL_CONTROLLER_BUTTON_X))             b |= (1u << 3);
@@ -203,7 +166,6 @@ exd_input_t *input_create(const exd_config_t *cfg) {
     if (!inp) return NULL;
     if (cfg) {
         inp->cfg = *cfg;
-        inp->touch_mouse = cfg->touch_mouse;
     }
     inp->pad_state.hat = 8;
     open_first_available_gamepad(inp);
@@ -240,8 +202,6 @@ void input_unbind_session(exd_input_t *inp) {
     }
     inp->aoa_dev = NULL;
     inp->stream = NULL;
-    inp->has_deferred_motion = false;
-    inp->last_motion_tx_ns = 0;
 }
 
 bool input_poll(exd_input_t *inp) {
@@ -281,7 +241,7 @@ bool input_poll(exd_input_t *inp) {
                 bool down = (ev.type == SDL_KEYDOWN);
                 bool rctrl = (ev.key.keysym.mod & KMOD_RCTRL) != 0;
 
-                /* Local receiver hotkeys (F11 or Right-Ctrl + F/B/R/T/Q) */
+                /* Local receiver hotkeys (F11 or Right-Ctrl + F/B/R/Q) */
                 if (down && !ev.key.repeat) {
                     if (ev.key.keysym.scancode == SDL_SCANCODE_F11 ||
                         (rctrl && ev.key.keysym.scancode == SDL_SCANCODE_F)) {
@@ -296,12 +256,6 @@ bool input_poll(exd_input_t *inp) {
                     if (rctrl && ev.key.keysym.scancode == SDL_SCANCODE_R) {
                         if (inp->stream) usb_stream_request_idr(inp->stream);
                         fprintf(stderr, "[INPUT] Requested manual IDR sync frame\n");
-                        break;
-                    }
-                    if (rctrl && ev.key.keysym.scancode == SDL_SCANCODE_T) {
-                        inp->touch_mouse = !inp->touch_mouse;
-                        fprintf(stderr, "[INPUT] Pointer injection mode: %s\n",
-                                inp->touch_mouse ? "TOUCHSCREEN" : "MOUSE");
                         break;
                     }
                     if (rctrl && ev.key.keysym.scancode == SDL_SCANCODE_Q) {
@@ -325,56 +279,8 @@ bool input_poll(exd_input_t *inp) {
                 break;
             }
 
-            case SDL_MOUSEMOTION: {
-                uint8_t act = (inp->mouse_buttons != 0) ? EXD_MOUSE_MOVE : EXD_MOUSE_HOVER;
-                if (!inp->touch_mouse || inp->mouse_buttons != 0) {
-                    /* Coalesce high-polling-rate (1000 Hz) motion into latest position */
-                    inp->has_deferred_motion = true;
-                    inp->deferred_act = act;
-                    inp->deferred_x = ev.motion.x;
-                    inp->deferred_y = ev.motion.y;
-                }
-                break;
-            }
-
-            case SDL_MOUSEBUTTONDOWN:
-            case SDL_MOUSEBUTTONUP: {
-                inp->has_deferred_motion = false;
-                inp->last_motion_tx_ns = 0;
-                uint8_t mask = sdl_button_to_mask(ev.button.button);
-                if (ev.type == SDL_MOUSEBUTTONDOWN) {
-                    inp->mouse_buttons |= mask;
-                    send_mouse_pkt(inp, EXD_MOUSE_DOWN, ev.button.x, ev.button.y, 0, 0);
-                } else {
-                    inp->mouse_buttons &= (uint8_t)~mask;
-                    send_mouse_pkt(inp, EXD_MOUSE_UP, ev.button.x, ev.button.y, 0, 0);
-                }
-                break;
-            }
-
-            case SDL_MOUSEWHEEL: {
-                inp->has_deferred_motion = false;
-                inp->last_motion_tx_ns = 0;
-                int mx = 0, my = 0;
-                SDL_GetMouseState(&mx, &my);
-                send_mouse_pkt(inp, EXD_MOUSE_SCROLL, mx, my,
-                               ev.wheel.y * 120, ev.wheel.x * 120);
-                break;
-            }
-
             default:
                 break;
-        }
-    }
-
-    /* Rate-limit coalesced hover/drag packets to <=500 Hz (2 ms) for ultra-snappy gaming aim
-     * while preventing 1000-8000 Hz gaming mice from saturating half-duplex USB 2.0 Bulk OUT. */
-    if (inp->has_deferred_motion && inp->stream) {
-        uint64_t now = exd_now_ns();
-        if (now - inp->last_motion_tx_ns >= 2000000ULL) {
-            send_mouse_pkt(inp, inp->deferred_act, inp->deferred_x, inp->deferred_y, 0, 0);
-            inp->last_motion_tx_ns = now;
-            inp->has_deferred_motion = false;
         }
     }
 

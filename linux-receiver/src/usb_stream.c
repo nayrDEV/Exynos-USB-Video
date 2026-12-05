@@ -9,14 +9,30 @@
 #include <string.h>
 #include <sys/time.h>
 
-#define USB_IN_NUM_TRANSFERS   8
-#define USB_IN_TRANSFER_SIZE   (64u * 1024u) /* 64 KiB per URB -> 512 KiB in flight */
+/*
+ * Path A USB 2.0 Bulk tuning (aligned to Android f_accessory 16 KiB BULK_BUFFER_SIZE):
+ *   - 12 x 32 KiB URBs in flight (384 KiB ring) lowers per-frame URB completion latency
+ *     while keeping ample headroom for 120 Mbps keyframes.
+ *   - Single-URB zero-copy fast path avoids copying contiguous packets into payload_buf.
+ *   - Pre-allocated Bulk OUT transfer pool eliminates malloc/libusb_alloc_transfer churn.
+ */
+#define USB_IN_NUM_TRANSFERS   12
+#define USB_IN_TRANSFER_SIZE   (32u * 1024u)
 #define USB_OUT_TIMEOUT_MS     250
+#define USB_OUT_POOL_SIZE      8
+#define USB_OUT_SLOT_CAP       256u
 
 typedef enum {
     PARSE_HEADER = 0,
     PARSE_PAYLOAD = 1,
 } parse_state_t;
+
+typedef struct {
+    struct exd_usb_stream  *stream;
+    struct libusb_transfer *xfer;
+    uint8_t                 buf[USB_OUT_SLOT_CAP];
+    atomic_bool             in_use;
+} out_slot_t;
 
 struct exd_usb_stream {
     exd_aoa_device_t    *dev;
@@ -34,6 +50,7 @@ struct exd_usb_stream {
 
     struct libusb_transfer *in_xfers[USB_IN_NUM_TRANSFERS];
     uint8_t                *in_bufs[USB_IN_NUM_TRANSFERS];
+    out_slot_t              out_pool[USB_OUT_POOL_SIZE];
 
     /* Framing state (owned exclusively by event_thread callbacks) */
     parse_state_t        parse_state;
@@ -83,27 +100,38 @@ static void feed_stream_bytes(exd_usb_stream_t *s, const uint8_t *data, size_t l
     size_t off = 0;
     while (off < len) {
         if (s->parse_state == PARSE_HEADER) {
-            size_t need = sizeof(exd_packet_header_t) - s->hdr_pos;
-            size_t take = (len - off < need) ? (len - off) : need;
-            memcpy(s->hdr_buf + s->hdr_pos, data + off, take);
-            s->hdr_pos += take;
-            off += take;
+            if (s->hdr_pos == 0 && (len - off) >= sizeof(exd_packet_header_t)) {
+                /* Contiguous header fast path (no staging memcpy when aligned in URB) */
+                if (read_le32(data + off) != EXD_MAGIC) {
+                    memcpy(s->hdr_buf, data + off + 1, sizeof(exd_packet_header_t) - 1);
+                    s->hdr_pos = sizeof(exd_packet_header_t) - 1;
+                    off += sizeof(exd_packet_header_t);
+                    maybe_request_idr_throttled(s, "USB stream magic resync");
+                    continue;
+                }
+                memcpy(&s->cur_hdr, data + off, sizeof(exd_packet_header_t));
+                off += sizeof(exd_packet_header_t);
+            } else {
+                size_t need = sizeof(exd_packet_header_t) - s->hdr_pos;
+                size_t take = (len - off < need) ? (len - off) : need;
+                memcpy(s->hdr_buf + s->hdr_pos, data + off, take);
+                s->hdr_pos += take;
+                off += take;
 
-            if (s->hdr_pos < sizeof(exd_packet_header_t)) {
-                continue;
+                if (s->hdr_pos < sizeof(exd_packet_header_t)) {
+                    continue;
+                }
+
+                if (read_le32(s->hdr_buf) != EXD_MAGIC) {
+                    memmove(s->hdr_buf, s->hdr_buf + 1, sizeof(exd_packet_header_t) - 1);
+                    s->hdr_pos = sizeof(exd_packet_header_t) - 1;
+                    maybe_request_idr_throttled(s, "USB stream magic resync");
+                    continue;
+                }
+
+                memcpy(&s->cur_hdr, s->hdr_buf, sizeof(exd_packet_header_t));
+                s->hdr_pos = 0;
             }
-
-            uint32_t magic = read_le32(s->hdr_buf);
-            if (magic != EXD_MAGIC) {
-                /* Slide window by 1 byte to resynchronize on EXD_MAGIC */
-                memmove(s->hdr_buf, s->hdr_buf + 1, sizeof(exd_packet_header_t) - 1);
-                s->hdr_pos = sizeof(exd_packet_header_t) - 1;
-                maybe_request_idr_throttled(s, "USB stream magic resync");
-                continue;
-            }
-
-            memcpy(&s->cur_hdr, s->hdr_buf, sizeof(exd_packet_header_t));
-            s->hdr_pos = 0;
 
             if (s->cur_hdr.version != EXD_PROTO_VERSION ||
                 s->cur_hdr.payload_len > EXD_MAX_PAYLOAD_SIZE) {
@@ -122,6 +150,12 @@ static void feed_stream_bytes(exd_usb_stream_t *s, const uint8_t *data, size_t l
                 if (s->on_packet) {
                     s->on_packet(&s->cur_hdr, NULL, rx_ns, s->userdata);
                 }
+            } else if ((len - off) >= s->cur_hdr.payload_len) {
+                /* Zero-copy single-URB fast path: dispatch directly from URB buffer! */
+                if (s->on_packet) {
+                    s->on_packet(&s->cur_hdr, data + off, rx_ns, s->userdata);
+                }
+                off += s->cur_hdr.payload_len;
             } else {
                 if (!ensure_payload_capacity(s, s->cur_hdr.payload_len)) {
                     fprintf(stderr, "[USB] Out of memory for payload (%u bytes)\n",
@@ -129,7 +163,10 @@ static void feed_stream_bytes(exd_usb_stream_t *s, const uint8_t *data, size_t l
                     s->parse_state = PARSE_HEADER;
                     continue;
                 }
-                s->payload_pos = 0;
+                size_t avail = len - off;
+                memcpy(s->payload_buf, data + off, avail);
+                s->payload_pos = avail;
+                off = len;
                 s->parse_state = PARSE_PAYLOAD;
             }
         } else {
@@ -237,12 +274,19 @@ exd_usb_stream_t *usb_stream_start(exd_aoa_device_t *dev,
     atomic_init(&s->active_out_transfers, 0);
     atomic_init(&s->out_seq, 0);
 
-    /* Pre-allocate 512 KiB reassembly buffer */
+    /* Pre-allocate 512 KiB reassembly buffer (only used for multi-URB frames >32 KiB) */
     s->payload_cap = 512u * 1024u;
     s->payload_buf = (uint8_t *)malloc(s->payload_cap);
     if (!s->payload_buf) {
         free(s);
         return NULL;
+    }
+
+    /* Pre-allocate zero-alloc Bulk OUT transfer pool */
+    for (int i = 0; i < USB_OUT_POOL_SIZE; i++) {
+        s->out_pool[i].stream = s;
+        s->out_pool[i].xfer = libusb_alloc_transfer(0);
+        atomic_init(&s->out_pool[i].in_use, false);
     }
 
     for (int i = 0; i < USB_IN_NUM_TRANSFERS; i++) {
@@ -309,6 +353,13 @@ void usb_stream_stop(exd_usb_stream_t *s) {
         pthread_join(s->event_thread, NULL);
     }
 
+    for (int i = 0; i < USB_OUT_POOL_SIZE; i++) {
+        if (s->out_pool[i].xfer) {
+            libusb_free_transfer(s->out_pool[i].xfer);
+            s->out_pool[i].xfer = NULL;
+        }
+    }
+
     for (int i = 0; i < USB_IN_NUM_TRANSFERS; i++) {
         if (s->in_xfers[i]) {
             libusb_free_transfer(s->in_xfers[i]);
@@ -323,7 +374,23 @@ bool usb_stream_is_alive(const exd_usb_stream_t *s) {
     return s && atomic_load(&s->alive);
 }
 
-static void LIBUSB_CALL bulk_out_cb(struct libusb_transfer *xfer) {
+static void LIBUSB_CALL bulk_out_pooled_cb(struct libusb_transfer *xfer) {
+    out_slot_t *slot = (out_slot_t *)xfer->user_data;
+    exd_usb_stream_t *s = slot ? slot->stream : NULL;
+    if (xfer->status != LIBUSB_TRANSFER_COMPLETED &&
+        xfer->status != LIBUSB_TRANSFER_CANCELLED &&
+        s && s->verbose) {
+        fprintf(stderr, "[USB] Bulk OUT transfer ended with status=%d\n", xfer->status);
+    }
+    if (slot) {
+        atomic_store(&slot->in_use, false);
+    }
+    if (s) {
+        atomic_fetch_sub(&s->active_out_transfers, 1);
+    }
+}
+
+static void LIBUSB_CALL bulk_out_dyn_cb(struct libusb_transfer *xfer) {
     exd_usb_stream_t *s = (exd_usb_stream_t *)xfer->user_data;
     if (xfer->status != LIBUSB_TRANSFER_COMPLETED &&
         xfer->status != LIBUSB_TRANSFER_CANCELLED &&
@@ -347,11 +414,6 @@ int usb_stream_send_packet(exd_usb_stream_t *s,
     }
 
     size_t total = sizeof(exd_packet_header_t) + payload_len;
-    uint8_t *buf = (uint8_t *)malloc(total);
-    if (!buf) {
-        return LIBUSB_ERROR_NO_MEM;
-    }
-
     exd_packet_header_t hdr;
     hdr.magic = EXD_MAGIC;
     hdr.version = EXD_PROTO_VERSION;
@@ -361,6 +423,43 @@ int usb_stream_send_packet(exd_usb_stream_t *s,
     hdr.payload_len = payload_len;
     hdr.timestamp_ns = exd_now_ns();
 
+    /* Fast zero-alloc pooled Bulk OUT slot for control/heartbeat/key packets (<=256 B) */
+    if (total <= USB_OUT_SLOT_CAP) {
+        for (int i = 0; i < USB_OUT_POOL_SIZE; i++) {
+            out_slot_t *slot = &s->out_pool[i];
+            if (!slot->xfer) continue;
+            bool expected = false;
+            if (atomic_compare_exchange_strong(&slot->in_use, &expected, true)) {
+                memcpy(slot->buf, &hdr, sizeof(hdr));
+                if (payload && payload_len > 0) {
+                    memcpy(slot->buf + sizeof(hdr), payload, payload_len);
+                }
+                libusb_fill_bulk_transfer(
+                    slot->xfer,
+                    s->dev->dev_handle,
+                    s->dev->ep_out,
+                    slot->buf,
+                    (int)total,
+                    bulk_out_pooled_cb,
+                    slot,
+                    USB_OUT_TIMEOUT_MS
+                );
+                atomic_fetch_add(&s->active_out_transfers, 1);
+                int rc = libusb_submit_transfer(slot->xfer);
+                if (rc != 0) {
+                    atomic_fetch_sub(&s->active_out_transfers, 1);
+                    atomic_store(&slot->in_use, false);
+                }
+                return rc;
+            }
+        }
+    }
+
+    /* Fallback dynamic allocation if pool temporarily saturated or oversized payload */
+    uint8_t *buf = (uint8_t *)malloc(total);
+    if (!buf) {
+        return LIBUSB_ERROR_NO_MEM;
+    }
     memcpy(buf, &hdr, sizeof(hdr));
     if (payload && payload_len > 0) {
         memcpy(buf + sizeof(hdr), payload, payload_len);
@@ -378,7 +477,7 @@ int usb_stream_send_packet(exd_usb_stream_t *s,
         s->dev->ep_out,
         buf,
         (int)total,
-        bulk_out_cb,
+        bulk_out_dyn_cb,
         s,
         USB_OUT_TIMEOUT_MS
     );

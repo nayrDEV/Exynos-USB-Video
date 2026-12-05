@@ -120,22 +120,13 @@ object SelfTest {
             onError = { err -> System.err.println("[ERR] $err") }
         )
         val surface = enc.start()
+        priv.setFramePacerEnabled(true)
         val vidRc = priv.startMirroring(surface, enc.encodedWidth, enc.encodedHeight, info.refreshRate)
 
-        // Move mouse cursor continuously at ~120 Hz for 1.5s to drive real 120 FPS mirror output
-        val mouseStart = SystemClock.elapsedRealtime()
-        var step = 0
-        while (SystemClock.elapsedRealtime() - mouseStart < 1500L) {
-            val nx = 16000 + ((step * 371) % 32000)
-            val ny = 16000 + ((step * 257) % 32000)
-            priv.injectMouseEvent(
-                Protocol.MOUSE_HOVER, 0, Protocol.MOUSE_FLAG_ABS,
-                nx, ny, 0, 0, info.width, info.height
-            )
-            step++
-            if (step == 90) enc.requestSyncFrame()
-            Thread.sleep(8)
-        }
+        // Drive 1.5s steady stream via native SurfaceControl pacer + mid-run IDR request
+        Thread.sleep(750)
+        enc.requestSyncFrame()
+        Thread.sleep(750)
 
         priv.stopMirroring()
         priv.setLockRefreshRate(0)
@@ -145,7 +136,7 @@ object SelfTest {
         val dt = (SystemClock.elapsedRealtimeNanos() - startNs) / 1e9
         val measuredFps = if (dt > 0.0) frameCount.get() / dt else 0.0
         println(
-            "[4/5] Video Mirror + 120Hz Mouse Stress OK (rc=$vidRc): ${frameCount.get()} frames " +
+            "[4/5] Video Mirror + 120Hz Pacer Stress OK (rc=$vidRc): ${frameCount.get()} frames " +
                 "(${String.format("%.1f", measuredFps)} FPS), ${csdCount.get()} CSD in ${String.format("%.2f", dt)}s"
         )
         println("[5/5] OVERALL: video=${vidRc == 0 && frameCount.get() > 0} | audio=$audioOk | lockedHz=${info.refreshRate}")
@@ -153,8 +144,7 @@ object SelfTest {
     }
 
     /**
-     * Empirical 120 FPS benchmark on live Galaxy hardware (run with pointer_location=1):
-     * Injects >250 Hz mouse hover so Display 0 redraws every single VSync, then compares:
+     * Empirical 120 FPS benchmark on live Galaxy hardware driven by native SurfaceControl pacer:
      *   (A) Old behavior: Adaptive (unlocked) + VirtualDisplay 0 Hz
      *   (B) Locked 120 Hz + VirtualDisplay 120 Hz
      *   (C) Locked 120 Hz + VirtualDisplay   0 Hz (unlimited, pacesetter-locked)
@@ -162,6 +152,7 @@ object SelfTest {
     private fun runBench120(priv: PrivilegedDisplayService, info: DisplayMetricsInfo) {
         fun measureCase(label: String, lock120: Boolean, vdReqHz: Int) {
             if (lock120) priv.setLockRefreshRate(info.refreshRate) else priv.setLockRefreshRate(0)
+            priv.setFramePacerEnabled(true)
             Thread.sleep(450)
 
             val frames = AtomicInteger(0)
@@ -183,31 +174,14 @@ object SelfTest {
             val rc = priv.startMirroring(encSurface, enc.encodedWidth, enc.encodedHeight, vdReqHz)
 
             try {
-                // Warmup 500ms so Adaptive idleTimer (250ms) settles before measuring
-                val warmEnd = SystemClock.elapsedRealtime() + 500L
-                var tick = 0
-                while (SystemClock.elapsedRealtime() < warmEnd) {
-                    priv.injectMouseEvent(
-                        Protocol.MOUSE_HOVER, 0, Protocol.MOUSE_FLAG_ABS,
-                        20000 + ((tick++) * 131) % 25000, 20000 + (tick * 97) % 25000,
-                        0, 0, info.width, info.height
-                    )
-                    Thread.sleep(3)
-                }
+                // Warmup 500ms so Adaptive idleTimer settles before measuring
+                Thread.sleep(500)
 
-                // Measure 2.5s steady state under continuous >250Hz mouse hover
+                // Measure 2.5s steady state under continuous native pacer
                 frames.set(0)
                 totalBytes.set(0L)
                 val t0 = SystemClock.elapsedRealtimeNanos()
-                val measEnd = SystemClock.elapsedRealtime() + 2500L
-                while (SystemClock.elapsedRealtime() < measEnd) {
-                    priv.injectMouseEvent(
-                        Protocol.MOUSE_HOVER, 0, Protocol.MOUSE_FLAG_ABS,
-                        20000 + ((tick++) * 131) % 25000, 20000 + (tick * 97) % 25000,
-                        0, 0, info.width, info.height
-                    )
-                    Thread.sleep(3)
-                }
+                Thread.sleep(2500)
                 val dt = (SystemClock.elapsedRealtimeNanos() - t0) / 1e9
                 val encFps = frames.get() / dt
                 val mbps = (totalBytes.get() * 8.0) / (dt * 1e6)
@@ -324,19 +298,10 @@ object SelfTest {
                 priv.setFramePacerEnabled(true)
                 println(String.format(java.util.Locale.US, "[AOSP-DESKTOP] Performance Mode (pacer OFF): %.1f idle FPS (GPU freed)", offFps))
 
-                val endMs = SystemClock.elapsedRealtime() + 1200L
-                var step = 0
-                while (SystemClock.elapsedRealtime() < endMs) {
-                    val nx = 16000 + ((step * 371) % 32000)
-                    val ny = 16000 + ((step * 257) % 32000)
-                    priv.injectMouseEvent(
-                        Protocol.MOUSE_HOVER, 0, Protocol.MOUSE_FLAG_ABS,
-                        nx, ny, 0, 0, targetW, targetH
-                    )
-                    step++
-                    if (step == 30) enc.requestSyncFrame()
-                    Thread.sleep(16)
-                }
+                // Verify mid-stream IDR sync frame
+                Thread.sleep(300L)
+                enc.requestSyncFrame()
+                Thread.sleep(400L)
 
                 // Test 1: RecentsActivity (3 vertical bars) open -> detect bounds -> dismiss cleanly
                 try {
@@ -359,17 +324,7 @@ object SelfTest {
                 val offRc = priv.setPhoneScreenPower(false)
                 var framesDuringOff = 0
                 try {
-                    val offEnd = SystemClock.elapsedRealtime() + 600L
-                    while (SystemClock.elapsedRealtime() < offEnd) {
-                        val nx = 16000 + ((step * 371) % 32000)
-                        val ny = 16000 + ((step * 257) % 32000)
-                        priv.injectMouseEvent(
-                            Protocol.MOUSE_HOVER, 0, Protocol.MOUSE_FLAG_ABS,
-                            nx, ny, 0, 0, targetW, targetH
-                        )
-                        step++
-                        Thread.sleep(16)
-                    }
+                    Thread.sleep(600L)
                     framesDuringOff = frames.get() - framesBeforeOff
                 } finally {
                     val onRc = priv.setPhoneScreenPower(true)

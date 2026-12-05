@@ -82,6 +82,21 @@ int main(void) {
     fps = exd_fps_meter_tick(&meter, t + 500000000ULL);
     assert(fps > 1.99 && fps < 2.01);
 
-    printf("ALL C11 HEADLESS TESTS PASSED (protocol + dpad_hat + viewport_norm + keycodes + fps_meter)\n");
+    /* 6. Fast HEVC Annex-B VPS detector (avoids redundant CSD malloc+memcpy on IDRs) */
+    const uint8_t vps4[] = { 0x00, 0x00, 0x00, 0x01, 0x40, 0x01, 0x0C }; /* NAL type 32 */
+    const uint8_t vps3[] = { 0x00, 0x00, 0x01, 0x40, 0x01 };
+    const uint8_t idr_only[] = { 0x00, 0x00, 0x00, 0x01, 0x26, 0x01, 0xAF }; /* NAL type 19 */
+    const uint8_t p_slice[]  = { 0x00, 0x00, 0x00, 0x01, 0x02, 0x01, 0xD0 }; /* NAL type 1 */
+    const uint8_t aud_then_vps[] = { 0x00, 0x00, 0x00, 0x01, 0x46, 0x01, 0x10,
+                                     0x00, 0x00, 0x00, 0x01, 0x40, 0x01 };
+    assert(exd_hevc_has_vps(vps4, sizeof(vps4)));
+    assert(exd_hevc_has_vps(vps3, sizeof(vps3)));
+    assert(exd_hevc_has_vps(aud_then_vps, sizeof(aud_then_vps)));
+    assert(!exd_hevc_has_vps(idr_only, sizeof(idr_only)));
+    assert(!exd_hevc_has_vps(p_slice, sizeof(p_slice)));
+    assert(!exd_hevc_has_vps(NULL, 16));
+    assert(!exd_hevc_has_vps(vps4, 3));
+
+    printf("ALL C11 HEADLESS TESTS PASSED (protocol + dpad_hat + viewport_norm + keycodes + fps_meter + hevc_vps)\n");
     return 0;
 }

@@ -27,7 +27,6 @@ typedef struct {
     bool        vsync;
     bool        force_sw_decode;
     bool        force_d3d9;
-    bool        touch_mouse;
     bool        benchmark_on_start;
     bool        no_driver_popup;
     bool        verbose;
@@ -55,7 +54,9 @@ typedef struct {
     uint64_t frames_presented;
     uint64_t frames_superseded;
     double   avg_decode_ms;
+    double   avg_swap_ms;
     double   avg_rx_to_present_ms;
+    double   avg_usb_rtt_ms;
     double   fps;
     uint32_t width;
     uint32_t height;
@@ -87,6 +88,7 @@ void               win_decoder_reset_session(exd_win_decoder_t *dec);
 bool               win_decoder_has_frame(exd_win_decoder_t *dec);
 void               win_decoder_get_viewport(exd_win_decoder_t *dec, exd_viewport_t *vp);
 void               win_decoder_get_stats(exd_win_decoder_t *dec, exd_stats_t *stats);
+void               win_decoder_note_usb_rtt(exd_win_decoder_t *dec, double rtt_ms);
 void               win_decoder_set_audio_label(exd_win_decoder_t *dec, const char *label);
 
 /* Studio Lossless LPCM Audio Output (WinMM waveOut — Win7 SP1+ / Win11) */

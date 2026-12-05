@@ -5,9 +5,11 @@ import android.hardware.usb.UsbManager
 import android.os.ParcelFileDescriptor
 import android.os.Process
 import android.os.SystemClock
+import android.system.ErrnoException
+import android.system.Os
+import android.system.OsConstants
 import android.util.Log
-import java.io.FileInputStream
-import java.io.FileOutputStream
+import java.io.FileDescriptor
 import java.io.IOException
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -21,13 +23,15 @@ import kotlin.concurrent.withLock
 /**
  * Bidirectional raw USB Bulk transport over Android Open Accessory 2.0 (ParcelFileDescriptor).
  *
- * Non-blocking TX architecture (Zero SurfaceFlinger/MediaCodec stall):
- *   - MediaCodec callback copies encoded NALU into a pre-allocated pooled slot (<0.1ms) and
- *     releases the MediaCodec output buffer IMMEDIATELY.
- *   - Dedicated high-priority `aoa-usb-tx` thread drains slots over USB Bulk IN so USB 2.0
- *     backpressure NEVER slows down the phone's UI or games.
- *   - Enforces USB 2.0 short-packet termination (pads 1 Annex-B trailing_zero_8bits byte if
- *     total transfer is an exact multiple of 512 bytes) to eliminate +8-16ms ZLP stalls.
+ * Path A Direct-Syscall Zero-JNI-Copy TX Architecture (v0.4.0):
+ *   - Uses pooled off-heap DirectByteBuffers + android.system.Os.write(fd, directBuf) directly,
+ *     bypassing FileOutputStream's 8 KiB chunking loop and JNI GetByteArrayRegion heap copies,
+ *     aligning writes cleanly with Android kernel f_accessory's 16 KiB BULK_BUFFER_SIZE.
+ *   - MediaCodec callback copies directly from MediaCodec's DirectByteBuffer into a pooled
+ *     off-heap DirectByteBuffer (<0.05 ms) and releases the MediaCodec buffer IMMEDIATELY.
+ *   - Strictly isolated video/audio pools (Bug B1) + USB 2.0 512B short-packet pad (H5).
+ *   - PC Mouse/Touch RX forwarding removed (zero Binder IPC overhead); lightweight event-driven
+ *     PC Keyboard, IDR, Heartbeat, and Control packets remain active.
  */
 class UsbAoaTransport(
     private val usbManager: UsbManager,
@@ -35,7 +39,6 @@ class UsbAoaTransport(
     private val listener: Listener
 ) {
     interface Listener {
-        fun onMouseInput(action: Int, buttons: Int, flags: Int, x: Int, y: Int, vscroll: Int, hscroll: Int)
         fun onKeyInput(action: Int, repeat: Int, androidKeyCode: Int, metaState: Int)
         fun onIdrRequested()
         fun onBenchmarkToggle(mode: Int)
@@ -44,15 +47,15 @@ class UsbAoaTransport(
     }
 
     internal class TxPacket(initialCap: Int, val isAudioSlot: Boolean = false) {
-        var data: ByteArray = ByteArray(initialCap)
+        var buf: ByteBuffer = ByteBuffer.allocateDirect(initialCap).order(ByteOrder.LITTLE_ENDIAN)
         var length: Int = 0
         var isControl: Boolean = false
         var isKeyframe: Boolean = false
 
         fun ensureCapacity(needed: Int) {
-            if (needed > data.size) {
+            if (needed > buf.capacity()) {
                 val newCap = ((needed + 65535) / 65536) * 65536
-                data = ByteArray(newCap)
+                buf = ByteBuffer.allocateDirect(newCap).order(ByteOrder.LITTLE_ENDIAN)
             }
         }
     }
@@ -61,8 +64,9 @@ class UsbAoaTransport(
      * Strictly isolated zero-GC video/audio slot pool & dual-priority TX queue.
      * Guarantees under USB 2.0 saturation:
      *   - Control & Audio packets ALWAYS preempt queued video frames so 100-120 Mbps bursts
-     *     never starve 5ms studio audio chunks (eliminates audio crackles/underruns).
-     *   - Video saturation ONLY reclaims oldest queued video slots in O(1) (never touches audio/control!).
+     *     never starve studio audio chunks (eliminates audio crackles/underruns).
+     *   - Video saturation ONLY reclaims oldest queued non-keyframe video slots in O(1)
+     *     (never touches audio/control slots!).
      *   - Video slots ALWAYS return to videoFreePool; audio/control slots ALWAYS return to audioFreePool.
      */
     internal class TxPoolQueue(
@@ -96,7 +100,6 @@ class UsbAoaTransport(
         }
 
         fun reclaimOldestVideoSlot(): TxPacket? = qLock.withLock {
-            // Prefer evicting oldest non-keyframe (P-frame) so queued IDR keyframes are preserved
             val iter = videoQueue.iterator()
             while (iter.hasNext()) {
                 val cand = iter.next()
@@ -137,7 +140,6 @@ class UsbAoaTransport(
             while (priorityQueue.isEmpty() && videoQueue.isEmpty()) {
                 qNotEmpty.await()
             }
-            // Strict priority: always drain tiny control & 5ms audio packets before next video frame
             priorityQueue.pollFirst() ?: videoQueue.removeFirst()
         }
 
@@ -157,10 +159,6 @@ class UsbAoaTransport(
             }
         }
 
-        /**
-         * Drops all queued stale video P-frames immediately when entering IDR recovery,
-         * freeing slots and emptying the USB wire so the upcoming clean IDR never triggers an IDR storm.
-         */
         fun clearQueuedVideoFrames() {
             qLock.withLock {
                 while (videoQueue.isNotEmpty()) {
@@ -173,8 +171,6 @@ class UsbAoaTransport(
 
     companion object {
         private const val TAG = "UsbAoaTransport"
-        // Short TX video ring (1 frame on USB wire + max 3 staged): eliminates +80-130ms FIFO lag
-        // while still absorbing a single 120 Mbps IDR keyframe (~20ms on USB 2.0) without IDR storms
         internal const val VIDEO_POOL_SLOTS = 4
         internal const val AUDIO_POOL_SLOTS = 16
         internal const val INITIAL_VIDEO_CAP = 384 * 1024
@@ -184,8 +180,7 @@ class UsbAoaTransport(
     }
 
     private var pfd: ParcelFileDescriptor? = null
-    private var inputStream: FileInputStream? = null
-    private var outputStream: FileOutputStream? = null
+    private var usbFd: FileDescriptor? = null
     private var txThread: Thread? = null
     private var rxThread: Thread? = null
 
@@ -195,7 +190,6 @@ class UsbAoaTransport(
     @Volatile
     private var lastIdrReqMs: Long = 0L
 
-    // Strictly isolated video & audio zero-GC pools feeding the single USB Bulk IN writer thread
     private val pool = TxPoolQueue()
 
     fun open(): Boolean {
@@ -206,9 +200,7 @@ class UsbAoaTransport(
         }
 
         pfd = opened
-        val fd = opened.fileDescriptor
-        inputStream = FileInputStream(fd)
-        outputStream = FileOutputStream(fd)
+        usbFd = opened.fileDescriptor
         running.set(true)
 
         txThread = Thread({ runTxLoop() }, "aoa-usb-tx").apply {
@@ -221,7 +213,7 @@ class UsbAoaTransport(
             start()
         }
 
-        Log.i(TAG, "USB AOA 2.0 Async Bulk transport opened (${accessory.manufacturer}/${accessory.model})")
+        Log.i(TAG, "USB AOA 2.0 Direct-Syscall Bulk transport opened (${accessory.manufacturer}/${accessory.model})")
         return true
     }
 
@@ -243,8 +235,8 @@ class UsbAoaTransport(
     }
 
     /**
-     * Non-blocking copy from MediaCodec's direct ByteBuffer into a pooled TX slot.
-     * Always returns immediately so caller can release the MediaCodec buffer in <0.1ms.
+     * Non-blocking direct-to-direct copy from MediaCodec's DirectByteBuffer into a pooled
+     * off-heap DirectByteBuffer (zero heap allocation, zero JNI pinning).
      */
     fun sendVideoFrame(
         src: ByteBuffer,
@@ -255,7 +247,6 @@ class UsbAoaTransport(
     ) {
         if (!running.get()) return
 
-        // If a previous P-frame was dropped due to USB saturation, wait for the requested IDR
         if (needIdrSync.get()) {
             if (!isKeyframe) {
                 return
@@ -269,13 +260,12 @@ class UsbAoaTransport(
             return
         }
         if (saturated && !isKeyframe) {
-            // Dropped a queued video P-frame: return slot, flush stale P-frames, and request throttled IDR
             pool.releaseSlot(slot)
             enterIdrRecovery()
             return
         }
 
-        // Pad 1 Annex-B trailing_zero_8bits byte if exact multiple of 512B to guarantee USB 2.0 short packet
+        // H5: Pad 1 Annex-B trailing_zero_8bits byte if exact multiple of 512B to guarantee USB 2.0 short packet
         val pad = if ((Protocol.HEADER_SIZE + size) % USB_HS_MAX_PKT == 0) 1 else 0
         val payloadLen = size + pad
         val total = Protocol.HEADER_SIZE + payloadLen
@@ -286,14 +276,16 @@ class UsbAoaTransport(
         slot.length = total
 
         val flags = if (isKeyframe) Protocol.FLAG_KEYFRAME else Protocol.FLAG_NONE
-        // Sequence is stamped exclusively on the single USB TX thread right before write()
-        Protocol.writeHeader(slot.data, 0, Protocol.PKT_VIDEO_FRAME, flags, 0, payloadLen, timestampNs)
+        val dst = slot.buf
+        Protocol.writeHeader(dst, Protocol.PKT_VIDEO_FRAME, flags, 0, payloadLen, timestampNs)
 
         src.position(offset)
         src.limit(offset + size)
-        src.get(slot.data, Protocol.HEADER_SIZE, size)
+        dst.position(Protocol.HEADER_SIZE)
+        dst.limit(total)
+        dst.put(src)
         if (pad == 1) {
-            slot.data[Protocol.HEADER_SIZE + size] = 0
+            dst.put(0.toByte())
         }
 
         if (!pool.offerVideoOrAudio(slot)) {
@@ -320,20 +312,20 @@ class UsbAoaTransport(
         )
     }
 
-    /**
-     * Non-blocking zero-GC enqueue of 5ms uncompressed LPCM audio chunk onto USB Bulk IN.
-     */
     fun sendAudioFrame(pcm: ByteArray, offset: Int, size: Int, timestampNs: Long) {
         if (!running.get() || size <= 0) return
-        val slot = pool.acquireAudioSlot() ?: return // Drop silently if USB momentarily stalled
+        val slot = pool.acquireAudioSlot() ?: return
         val total = Protocol.HEADER_SIZE + size
         slot.ensureCapacity(total)
         slot.isControl = false
         slot.isKeyframe = false
         slot.length = total
 
-        Protocol.writeHeader(slot.data, 0, Protocol.PKT_AUDIO_FRAME, Protocol.FLAG_NONE, 0, size, timestampNs)
-        System.arraycopy(pcm, offset, slot.data, Protocol.HEADER_SIZE, size)
+        val dst = slot.buf
+        Protocol.writeHeader(dst, Protocol.PKT_AUDIO_FRAME, Protocol.FLAG_NONE, 0, size, timestampNs)
+        dst.position(Protocol.HEADER_SIZE)
+        dst.limit(total)
+        dst.put(pcm, offset, size)
 
         pool.offerVideoOrAudio(slot)
     }
@@ -351,17 +343,37 @@ class UsbAoaTransport(
         slot.isControl = true
         slot.length = total
 
-        Protocol.writeHeader(slot.data, 0, type, flags, 0, payload.size, timestampNs)
+        val dst = slot.buf
+        Protocol.writeHeader(dst, type, flags, 0, payload.size, timestampNs)
         if (payload.isNotEmpty()) {
-            System.arraycopy(payload, 0, slot.data, Protocol.HEADER_SIZE, payload.size)
+            dst.position(Protocol.HEADER_SIZE)
+            dst.limit(total)
+            dst.put(payload, 0, payload.size)
         }
 
         pool.offerControl(slot)
     }
 
+    @Throws(IOException::class)
+    private fun writeDirectFully(fd: FileDescriptor, buf: ByteBuffer, totalLen: Int) {
+        buf.position(0)
+        buf.limit(totalLen)
+        while (buf.hasRemaining()) {
+            try {
+                val written = Os.write(fd, buf)
+                if (written <= 0) {
+                    throw IOException("Os.write returned $written")
+                }
+            } catch (e: ErrnoException) {
+                if (e.errno == OsConstants.EINTR) continue
+                throw IOException("Os.write errno=${e.errno}: ${e.message}", e)
+            }
+        }
+    }
+
     private fun runTxLoop() {
         Process.setThreadPriority(Process.THREAD_PRIORITY_MORE_FAVORABLE)
-        val out = outputStream ?: return
+        val fd = usbFd ?: return
 
         try {
             while (running.get()) {
@@ -371,10 +383,8 @@ class UsbAoaTransport(
                     break
                 }
                 try {
-                    // Single-thread monotonic wire sequence prevents false PC IDR storms when
-                    // 200Hz audio + 120Hz video + control threads enqueue concurrently.
-                    Protocol.patchSeq(pkt.data, txSeq.incrementAndGet(), 0)
-                    out.write(pkt.data, 0, pkt.length)
+                    Protocol.patchSeq(pkt.buf, txSeq.incrementAndGet())
+                    writeDirectFully(fd, pkt.buf, pkt.length)
                 } finally {
                     pool.releaseSlot(pkt)
                 }
@@ -390,7 +400,8 @@ class UsbAoaTransport(
 
     private fun runRxLoop() {
         Process.setThreadPriority(Process.THREAD_PRIORITY_MORE_FAVORABLE)
-        val inp = inputStream ?: return
+        val fd = usbFd ?: return
+        val rxDirect = ByteBuffer.allocateDirect(16384)
         val raw = ByteArray(16384)
         val hdrBuf = ByteArray(Protocol.HEADER_SIZE)
         var hdrPos = 0
@@ -400,12 +411,21 @@ class UsbAoaTransport(
 
         try {
             while (running.get()) {
-                val n = inp.read(raw)
+                rxDirect.clear()
+                val n = try {
+                    Os.read(fd, rxDirect)
+                } catch (e: ErrnoException) {
+                    if (e.errno == OsConstants.EINTR) continue
+                    throw IOException("Os.read errno=${e.errno}: ${e.message}", e)
+                }
                 if (n < 0) {
                     handleIoDisconnect("USB Bulk EOF")
                     break
                 }
                 if (n == 0) continue
+
+                rxDirect.flip()
+                rxDirect.get(raw, 0, n)
 
                 var off = 0
                 while (off < n) {
@@ -456,19 +476,8 @@ class UsbAoaTransport(
 
     private fun dispatchRxPacket(hdr: Protocol.PacketHeader, payload: ByteArray, len: Int) {
         when (hdr.type) {
-            Protocol.PKT_HID_MOUSE -> {
-                if (len >= Protocol.HID_MOUSE_SIZE) {
-                    val bb = ByteBuffer.wrap(payload, 0, len).order(ByteOrder.LITTLE_ENDIAN)
-                    val action = bb.get().toInt() and 0xFF
-                    val buttons = bb.get().toInt() and 0xFF
-                    val flags = bb.short.toInt() and 0xFFFF
-                    val x = bb.int
-                    val y = bb.int
-                    val vscroll = bb.int
-                    val hscroll = bb.int
-                    listener.onMouseInput(action, buttons, flags, x, y, vscroll, hscroll)
-                }
-            }
+            // PC mouse/touch injection removed in v0.4.0 for zero input/IPC overhead
+            Protocol.PKT_HID_MOUSE -> Unit
 
             Protocol.PKT_HID_KEY -> {
                 if (len >= Protocol.HID_KEY_SIZE) {
@@ -521,19 +530,10 @@ class UsbAoaTransport(
 
     private fun closeStreams() {
         try {
-            inputStream?.close()
-        } catch (_: Throwable) {
-        }
-        try {
-            outputStream?.close()
-        } catch (_: Throwable) {
-        }
-        try {
             pfd?.close()
         } catch (_: Throwable) {
         }
-        inputStream = null
-        outputStream = null
+        usbFd = null
         pfd = null
     }
 }

@@ -15,7 +15,6 @@ typedef struct {
     bool        fullscreen;        /* Start fullscreen */
     bool        vsync;             /* Enable VSync (default false for min latency) */
     bool        force_sw_decode;   /* Disable VA-API hardware decode */
-    bool        touch_mouse;       /* Inject mouse clicks as touchscreen events */
     bool        benchmark_on_start;/* Request benchmark overlay immediately */
     bool        verbose;           /* Verbose logging */
     const char *aoa_description;   /* AOA description string (default MIRROR_NATIVE) */

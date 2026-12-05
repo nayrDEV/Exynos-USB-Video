@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.18)
-project(exynos_xclipse_receiver VERSION 0.2.0 LANGUAGES C)
+project(exynos_xclipse_receiver VERSION 0.4.0 LANGUAGES C)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -36,6 +36,7 @@ target_link_libraries(exynos-xclipse-receiver PRIVATE
     PkgConfig::GLESV2
     PkgConfig::LIBDRM
     Threads::Threads
+    ${CMAKE_DL_LIBS}
     m
 )
 

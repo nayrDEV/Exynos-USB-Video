@@ -81,7 +81,20 @@ class HevcLowLatencyEncoder(
         )
 
         val mc = MediaCodec.createByCodecName(selectedCodecName)
-        configureWithFallback(mc, encodedWidth, encodedHeight, clampedFps, clampedBitrate)
+        val supportedVendor = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S) {
+            try {
+                mc.supportedVendorParameters.toSet().also { params ->
+                    if (params.isNotEmpty()) {
+                        Log.i(TAG, "Exynos MFC supported vendor params (${params.size})")
+                    }
+                }
+            } catch (_: Throwable) {
+                emptySet()
+            }
+        } else {
+            emptySet()
+        }
+        configureWithFallback(mc, encodedWidth, encodedHeight, clampedFps, clampedBitrate, supportedVendor)
 
         val thread = HandlerThread("exynos-mfc-enc", Process.THREAD_PRIORITY_MORE_FAVORABLE)
         thread.start()
@@ -173,7 +186,9 @@ class HevcLowLatencyEncoder(
         fps: Int,
         bitrate: Int,
         enableQpClamp: Boolean,
-        enableHighTierProfile: Boolean
+        enableHighTierProfile: Boolean,
+        enableExynosVendorLl: Boolean,
+        supportedVendorParams: Set<String>
     ): MediaFormat {
         val rcMode = if (useVbr) {
             MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR
@@ -214,6 +229,24 @@ class HevcLowLatencyEncoder(
                 setInteger(MediaFormat.KEY_VIDEO_QP_P_MIN, 10)
                 setInteger(MediaFormat.KEY_VIDEO_QP_P_MAX, 22)
             }
+
+            if (enableExynosVendorLl && supportedVendorParams.isNotEmpty()) {
+                // Hardware-verified Samsung Exynos MFC Codec2 low-latency extensions
+                // (NOTE: Do NOT set llwfd-mode=1; it switches MFC to HevcWFDEnc HWC writeback mode
+                //  and stalls standard COLOR_FormatSurface input with 0 frames!)
+                // - disable-dfr=1: prevents MFC internal dynamic frame-rate downscaling
+                // - ref-pframes=1: single reference P-frame minimizes DPB RAM bandwidth & latency
+                // - weighted-prediction=0: skips weighted-pred pass for faster per-frame MFC encode
+                if ("vendor.sec-ext-enc-disable-dfr.disable.value" in supportedVendorParams) {
+                    setInteger("vendor.sec-ext-enc-disable-dfr.disable.value", 1)
+                }
+                if ("vendor.sec-ext-enc-ref-pframes.number.value" in supportedVendorParams) {
+                    setInteger("vendor.sec-ext-enc-ref-pframes.number.value", 1)
+                }
+                if ("vendor.sec-enc-output.weighted-prediction.value" in supportedVendorParams) {
+                    setInteger("vendor.sec-enc-output.weighted-prediction.value", 0)
+                }
+            }
         }
     }
 
@@ -222,23 +255,31 @@ class HevcLowLatencyEncoder(
         width: Int,
         height: Int,
         fps: Int,
-        bitrate: Int
+        bitrate: Int,
+        supportedVendorParams: Set<String>
     ) {
+        data class Attempt(
+            val qpClamp: Boolean,
+            val highTier: Boolean,
+            val vendorLl: Boolean,
+            val label: String
+        )
         val attempts = listOf(
-            Triple(true, true, "Full Exynos MFC Sharp Low-Latency (HighTier 5.1 + QP<=22)"),
-            Triple(false, true, "Exynos MFC HighTier 5.1 Low-Latency"),
-            Triple(false, false, "Minimal Exynos MFC Low-Latency (zero B-frames)")
+            Attempt(true, true, true, "Full Exynos MFC Sharp Ultra-Low-Latency (HighTier 5.1 + QP<=22 + 1-Ref/No-DFR)"),
+            Attempt(true, true, false, "Full Exynos MFC Sharp Low-Latency (HighTier 5.1 + QP<=22)"),
+            Attempt(false, true, false, "Exynos MFC HighTier 5.1 Low-Latency"),
+            Attempt(false, false, false, "Minimal Exynos MFC Low-Latency (zero B-frames)")
         )
 
         var lastErr: Throwable? = null
-        for ((qpClamp, highTier, label) in attempts) {
+        for (a in attempts) {
             try {
-                val fmt = buildFormat(width, height, fps, bitrate, qpClamp, highTier)
+                val fmt = buildFormat(width, height, fps, bitrate, a.qpClamp, a.highTier, a.vendorLl, supportedVendorParams)
                 mc.configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-                Log.i(TAG, "Encoder profile active: $label")
+                Log.i(TAG, "Encoder profile active: ${a.label}")
                 return
             } catch (t: Throwable) {
-                Log.w(TAG, "Encoder profile '$label' rejected (${t.message}), trying fallback...")
+                Log.w(TAG, "Encoder profile '${a.label}' rejected (${t.message}), trying fallback...")
                 mc.reset()
                 lastErr = t
             }

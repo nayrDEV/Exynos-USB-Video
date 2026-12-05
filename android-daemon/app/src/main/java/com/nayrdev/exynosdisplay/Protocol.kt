@@ -106,6 +106,57 @@ object Protocol {
         dst[p + 3] = ((seq ushr 24) and 0xFF).toByte()
     }
 
+    /**
+     * DirectByteBuffer overload (Path A zero-JNI-copy USB TX): writes the 24-byte LE header
+     * directly into off-heap memory at position 0 without allocating a wrapper ByteBuffer.
+     */
+    fun writeHeader(
+        dst: ByteBuffer,
+        type: Byte,
+        flags: Short,
+        seq: Int,
+        payloadLen: Int,
+        timestampNs: Long
+    ) {
+        dst.order(ByteOrder.LITTLE_ENDIAN)
+        dst.putInt(0, MAGIC)
+        dst.put(4, VERSION)
+        dst.put(5, type)
+        dst.putShort(6, flags)
+        dst.putInt(SEQ_OFFSET, seq)
+        dst.putInt(12, payloadLen)
+        dst.putLong(16, timestampNs)
+    }
+
+    /**
+     * Patches the 32-bit LE sequence number directly in an off-heap DirectByteBuffer.
+     */
+    fun patchSeq(dst: ByteBuffer, seq: Int) {
+        dst.order(ByteOrder.LITTLE_ENDIAN)
+        dst.putInt(SEQ_OFFSET, seq)
+    }
+
+    /**
+     * Fast zero-allocation PCM silence check for LPCM chunks (16-bit or 32-bit IEEE Float).
+     * Returns true iff every byte in [0, length) is zero (exact digital silence).
+     */
+    fun isSilentPcmChunk(buf: ByteArray, length: Int): Boolean {
+        var i = 0
+        val limit = length.coerceAtMost(buf.size)
+        val fastLimit = limit - 7
+        while (i < fastLimit) {
+            val acc = (buf[i].toInt() or buf[i + 1].toInt() or buf[i + 2].toInt() or buf[i + 3].toInt() or
+                buf[i + 4].toInt() or buf[i + 5].toInt() or buf[i + 6].toInt() or buf[i + 7].toInt())
+            if (acc != 0) return false
+            i += 8
+        }
+        while (i < limit) {
+            if (buf[i].toInt() != 0) return false
+            i++
+        }
+        return true
+    }
+
     fun buildVideoConfigPayload(
         width: Int,
         height: Int,

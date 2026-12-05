@@ -7,6 +7,7 @@
 #include <d3d9.h>
 #include <dxgi.h>
 #include <dxgi1_2.h>
+#include <dxgi1_3.h>
 #include <dxgi1_5.h>
 #include <math.h>
 #include <stdio.h>
@@ -15,11 +16,15 @@
 
 #include <libavcodec/avcodec.h>
 #include <libavutil/avutil.h>
+#include <libavutil/buffer.h>
 #include <libavutil/frame.h>
 #include <libavutil/hwcontext.h>
 #include <libavutil/hwcontext_d3d11va.h>
 #include <libavutil/hwcontext_dxva2.h>
 
+#ifndef DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT
+#define DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT 0x00000040
+#endif
 #ifndef DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING
 #define DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING 0x00000800
 #endif
@@ -30,7 +35,9 @@
 #define D3DFMT_NV12 ((D3DFORMAT)MAKEFOURCC('N','V','1','2'))
 #endif
 
-#define WIN_PKT_QUEUE_CAP 8
+#define WIN_PKT_QUEUE_CAP      8
+#define WIN_PKT_POOL_CAP       (WIN_PKT_QUEUE_CAP + 4)
+#define D3D11_VP_IN_CACHE_CAP  32
 
 typedef HRESULT (WINAPI *PFN_D3D11CreateDevice)(
     IDXGIAdapter*, D3D_DRIVER_TYPE, HMODULE, UINT,
@@ -41,14 +48,27 @@ typedef HRESULT (WINAPI *PFN_Direct3DCreate9Ex)(UINT, IDirect3D9Ex**);
 typedef IDirect3D9* (WINAPI *PFN_Direct3DCreate9)(UINT);
 
 typedef struct {
-    uint8_t *data;
-    size_t   len;
-    uint64_t phone_ts_ns;
-    uint64_t host_rx_ns;
-    uint16_t flags;
-    bool     is_reconfig;
+    AVBufferRef *buf_ref;
+    size_t       cap;
+} win_pkt_pool_slot_t;
+
+typedef struct {
+    int                slot_idx;
+    uint8_t           *reconfig_csd;
+    size_t             len;
+    uint64_t           phone_ts_ns;
+    uint64_t           host_rx_ns;
+    uint16_t           flags;
+    bool               is_reconfig;
     exd_video_config_t vcfg;
 } win_pkt_t;
+
+typedef struct {
+    ID3D11Texture2D               *tex;
+    UINT                           slice;
+    ID3D11VideoProcessorInputView *view;
+    uint64_t                       last_used;
+} d3d11_vp_in_cache_t;
 
 typedef enum {
     RENDER_NONE  = 0,
@@ -86,6 +106,10 @@ struct exd_win_decoder {
     UINT                         vp_out_w;
     UINT                         vp_out_h;
     bool                         allow_tearing;
+    bool                         use_waitable_sc;
+    HANDLE                       frame_latency_waitable;
+    d3d11_vp_in_cache_t          vp_in_cache[D3D11_VP_IN_CACHE_CAP];
+    uint64_t                     vp_in_lru_tick;
 
     /* Direct3D 9Ex / D3D9 fallback (100% built into clean Windows 7 SP1 + Radeon HD 5450 + Wine) */
     IDirect3D9Ex       *d3d9_ex;
@@ -119,11 +143,16 @@ struct exd_win_decoder {
     uint8_t        *csd_buf;
     size_t          csd_len;
     bool            csd_pending;
+    uint8_t        *merge_buf;
+    size_t          merge_cap;
 
-    /* Packet queue (USB thread -> Decode thread) */
-    CRITICAL_SECTION   q_cs;
-    CONDITION_VARIABLE q_cv;
-    win_pkt_t          q_ring[WIN_PKT_QUEUE_CAP];
+    /* Zero-alloc packet pool & queue (USB thread -> Decode thread) */
+    CRITICAL_SECTION    q_cs;
+    CONDITION_VARIABLE  q_cv;
+    win_pkt_pool_slot_t pool[WIN_PKT_POOL_CAP];
+    int                 free_stack[WIN_PKT_POOL_CAP];
+    int                 free_top;
+    win_pkt_t           q_ring[WIN_PKT_QUEUE_CAP];
     int                q_head;
     int                q_tail;
     int                q_count;
@@ -220,7 +249,66 @@ static void convert_yuv_to_bgra(const AVFrame *f, uint8_t *dst, int dst_pitch) {
 /* ============================================================================
  * Direct3D 11 + VideoProcessor Backend (Zero-Copy D3D11VA)
  * ============================================================================ */
+static void d3d11_clear_vp_in_cache(exd_win_decoder_t *dec) {
+    for (int i = 0; i < D3D11_VP_IN_CACHE_CAP; i++) {
+        if (dec->vp_in_cache[i].view) {
+            ID3D11VideoProcessorInputView_Release(dec->vp_in_cache[i].view);
+            dec->vp_in_cache[i].view = NULL;
+        }
+        dec->vp_in_cache[i].tex = NULL;
+        dec->vp_in_cache[i].slice = 0;
+        dec->vp_in_cache[i].last_used = 0;
+    }
+}
+
+static ID3D11VideoProcessorInputView *d3d11_get_cached_vp_in_view(
+    exd_win_decoder_t *dec,
+    ID3D11Texture2D *tex,
+    UINT slice
+) {
+    dec->vp_in_lru_tick++;
+    int free_idx = -1;
+    int lru_idx = 0;
+    uint64_t oldest = UINT64_MAX;
+
+    for (int i = 0; i < D3D11_VP_IN_CACHE_CAP; i++) {
+        d3d11_vp_in_cache_t *e = &dec->vp_in_cache[i];
+        if (e->view && e->tex == tex && e->slice == slice) {
+            e->last_used = dec->vp_in_lru_tick;
+            return e->view;
+        }
+        if (!e->view && free_idx < 0) {
+            free_idx = i;
+        } else if (e->view && e->last_used < oldest) {
+            oldest = e->last_used;
+            lru_idx = i;
+        }
+    }
+
+    D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC iv_desc;
+    memset(&iv_desc, 0, sizeof(iv_desc));
+    iv_desc.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
+    iv_desc.Texture2D.ArraySlice = slice;
+
+    ID3D11VideoProcessorInputView *view = NULL;
+    HRESULT hr = ID3D11VideoDevice_CreateVideoProcessorInputView(
+        dec->vid_dev, (ID3D11Resource *)tex, dec->vp_enum, &iv_desc, &view
+    );
+    if (FAILED(hr) || !view) return NULL;
+
+    int dst_idx = (free_idx >= 0) ? free_idx : lru_idx;
+    if (dec->vp_in_cache[dst_idx].view) {
+        ID3D11VideoProcessorInputView_Release(dec->vp_in_cache[dst_idx].view);
+    }
+    dec->vp_in_cache[dst_idx].tex = tex;
+    dec->vp_in_cache[dst_idx].slice = slice;
+    dec->vp_in_cache[dst_idx].view = view;
+    dec->vp_in_cache[dst_idx].last_used = dec->vp_in_lru_tick;
+    return view;
+}
+
 static void d3d11_release_vp(exd_win_decoder_t *dec) {
+    d3d11_clear_vp_in_cache(dec);
     if (dec->vp_out_view) { ID3D11VideoProcessorOutputView_Release(dec->vp_out_view); dec->vp_out_view = NULL; }
     if (dec->vp)          { ID3D11VideoProcessor_Release(dec->vp); dec->vp = NULL; }
     if (dec->vp_enum)     { ID3D11VideoProcessorEnumerator_Release(dec->vp_enum); dec->vp_enum = NULL; }
@@ -332,12 +420,20 @@ static bool init_d3d11_backend(exd_win_decoder_t *dec) {
         return false;
     }
 
-    /* Obtain DXGI factory from device */
+    /* Obtain DXGI factory from device + set minimum GPU frame latency = 1 (Win7-Win11!) */
     IDXGIDevice *dxgi_dev = NULL;
     IDXGIAdapter *adapter = NULL;
     IDXGIFactory *factory = NULL;
     hr = ID3D11Device_QueryInterface(dec->d3d11_dev, &IID_IDXGIDevice, (void **)&dxgi_dev);
     if (SUCCEEDED(hr) && dxgi_dev) {
+        static const GUID kIID_IDXGIDevice1 = {
+            0x77db970f, 0x6276, 0x48ba, { 0xba, 0x28, 0x07, 0x01, 0x43, 0xb4, 0x39, 0x2c }
+        };
+        IDXGIDevice1 *dxgi_dev1 = NULL;
+        if (SUCCEEDED(IDXGIDevice_QueryInterface(dxgi_dev, &kIID_IDXGIDevice1, (void **)&dxgi_dev1)) && dxgi_dev1) {
+            IDXGIDevice1_SetMaximumFrameLatency(dxgi_dev1, 1);
+            IDXGIDevice1_Release(dxgi_dev1);
+        }
         hr = IDXGIDevice_GetAdapter(dxgi_dev, &adapter);
         if (SUCCEEDED(hr) && adapter) {
             hr = IDXGIAdapter_GetParent(adapter, &IID_IDXGIFactory, (void **)&factory);
@@ -371,13 +467,27 @@ static bool init_d3d11_backend(exd_win_decoder_t *dec) {
     sc.OutputWindow = dec->hwnd;
     sc.Windowed = TRUE;
 
-    /* Try FLIP_DISCARD + ALLOW_TEARING first (Win10/11 lowest latency), fallback to DISCARD (Win7/8) */
+    /*
+     * Latency hierarchy (H6 Win7 SP1-11 safe):
+     *   1. FLIP_DISCARD + ALLOW_TEARING + FRAME_LATENCY_WAITABLE_OBJECT (Win10/11 depth-1 queue)
+     *   2. FLIP_DISCARD + ALLOW_TEARING (Win8.1/10 without waitable)
+     *   3. DISCARD (clean Windows 7 SP1 fallback)
+     */
     sc.BufferCount = 2;
     sc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
-    sc.Flags = dec->allow_tearing ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0;
+    sc.Flags = (dec->allow_tearing ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0u) |
+               DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
     hr = IDXGIFactory_CreateSwapChain(factory, (IUnknown *)dec->d3d11_dev, &sc, &dec->swap_chain);
+    if (SUCCEEDED(hr) && dec->swap_chain) {
+        dec->use_waitable_sc = true;
+    } else {
+        dec->use_waitable_sc = false;
+        sc.Flags = dec->allow_tearing ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0u;
+        hr = IDXGIFactory_CreateSwapChain(factory, (IUnknown *)dec->d3d11_dev, &sc, &dec->swap_chain);
+    }
     if (FAILED(hr)) {
         dec->allow_tearing = false;
+        dec->use_waitable_sc = false;
         sc.BufferCount = 1;
         sc.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
         sc.Flags = 0;
@@ -388,6 +498,18 @@ static bool init_d3d11_backend(exd_win_decoder_t *dec) {
     IDXGIFactory_Release(factory);
 
     if (FAILED(hr) || !dec->swap_chain) return false;
+
+    if (dec->use_waitable_sc) {
+        static const GUID kIID_IDXGISwapChain2 = {
+            0xa8be2ac4, 0x199f, 0x4946, { 0xb3, 0x31, 0x79, 0x59, 0x9f, 0xb9, 0x8d, 0xe7 }
+        };
+        IDXGISwapChain2 *sc2 = NULL;
+        if (SUCCEEDED(IDXGISwapChain_QueryInterface(dec->swap_chain, &kIID_IDXGISwapChain2, (void **)&sc2)) && sc2) {
+            IDXGISwapChain2_SetMaximumFrameLatency(sc2, 1);
+            dec->frame_latency_waitable = IDXGISwapChain2_GetFrameLatencyWaitableObject(sc2);
+            IDXGISwapChain2_Release(sc2);
+        }
+    }
 
     /* Verify VideoProcessor works on a quick probe (e.g. catches software/Wine stubs cleanly) */
     if (!d3d11_ensure_vp(dec, 1280, 720, sc.BufferDesc.Width, sc.BufferDesc.Height)) {
@@ -400,6 +522,11 @@ static bool init_d3d11_backend(exd_win_decoder_t *dec) {
 
 static void cleanup_d3d11_backend(exd_win_decoder_t *dec) {
     d3d11_release_vp(dec);
+    if (dec->frame_latency_waitable) {
+        CloseHandle(dec->frame_latency_waitable);
+        dec->frame_latency_waitable = NULL;
+    }
+    dec->use_waitable_sc = false;
     if (dec->swap_chain) { IDXGISwapChain_Release(dec->swap_chain); dec->swap_chain = NULL; }
     if (dec->vid_ctx)    { ID3D11VideoContext_Release(dec->vid_ctx); dec->vid_ctx = NULL; }
     if (dec->vid_dev)    { ID3D11VideoDevice_Release(dec->vid_dev); dec->vid_dev = NULL; }
@@ -415,6 +542,7 @@ static bool d3d11_ensure_sw_tex(exd_win_decoder_t *dec, UINT in_w, UINT in_h) {
         return true;
     }
     if (dec->sw_tex) {
+        d3d11_clear_vp_in_cache(dec);
         ID3D11Texture2D_Release(dec->sw_tex);
         dec->sw_tex = NULL;
     }
@@ -474,11 +602,17 @@ static bool d3d11_ensure_sw_tex(exd_win_decoder_t *dec, UINT in_w, UINT in_h) {
 static bool d3d11_render_frame(exd_win_decoder_t *dec, const AVFrame *frame) {
     if (dec->resize_pending && dec->win_w > 0 && dec->win_h > 0) {
         d3d11_release_vp(dec);
-        UINT flags = dec->allow_tearing ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0;
+        UINT flags = (dec->allow_tearing ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0u) |
+                     (dec->use_waitable_sc ? DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT : 0u);
         IDXGISwapChain_ResizeBuffers(dec->swap_chain, 0,
                                      (UINT)dec->win_w, (UINT)dec->win_h,
                                      DXGI_FORMAT_UNKNOWN, flags);
         dec->resize_pending = false;
+    }
+
+    if (dec->frame_latency_waitable) {
+        /* Drain signaled latency token cleanly (non-blocking when tearing/immediate) */
+        WaitForSingleObject(dec->frame_latency_waitable, dec->cfg.vsync ? 4u : 0u);
     }
 
     UINT out_w = (UINT)(dec->win_w > 0 ? dec->win_w : 1280);
@@ -567,16 +701,8 @@ static bool d3d11_render_frame(exd_win_decoder_t *dec, const AVFrame *frame) {
         array_slice = 0;
     }
 
-    D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC iv_desc;
-    memset(&iv_desc, 0, sizeof(iv_desc));
-    iv_desc.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
-    iv_desc.Texture2D.ArraySlice = array_slice;
-
-    ID3D11VideoProcessorInputView *in_view = NULL;
-    HRESULT hr = ID3D11VideoDevice_CreateVideoProcessorInputView(
-        dec->vid_dev, (ID3D11Resource *)src_tex, dec->vp_enum, &iv_desc, &in_view
-    );
-    if (FAILED(hr) || !in_view) return false;
+    ID3D11VideoProcessorInputView *in_view = d3d11_get_cached_vp_in_view(dec, src_tex, array_slice);
+    if (!in_view) return false;
 
     RECT src_rc = { 0, 0, (LONG)in_w, (LONG)in_h };
     RECT dst_rc;
@@ -592,8 +718,7 @@ static bool d3d11_render_frame(exd_win_decoder_t *dec, const AVFrame *frame) {
     stream.Enable = TRUE;
     stream.pInputSurface = in_view;
 
-    hr = ID3D11VideoContext_VideoProcessorBlt(dec->vid_ctx, dec->vp, dec->vp_out_view, 0, 1, &stream);
-    ID3D11VideoProcessorInputView_Release(in_view);
+    HRESULT hr = ID3D11VideoContext_VideoProcessorBlt(dec->vid_ctx, dec->vp, dec->vp_out_view, 0, 1, &stream);
     if (FAILED(hr)) return false;
 
     UINT sync_interval = dec->cfg.vsync ? 1u : 0u;
@@ -628,6 +753,7 @@ static bool init_d3d9_backend(exd_win_decoder_t *dec) {
             &pp, NULL, &dec->d3d9_dev_ex
         );
         if (SUCCEEDED(hr) && dec->d3d9_dev_ex) {
+            IDirect3DDevice9Ex_SetMaximumFrameLatency(dec->d3d9_dev_ex, 1);
             dec->d3d9_dev = (IDirect3DDevice9 *)dec->d3d9_dev_ex;
             dec->d3d9_nv12_ok = SUCCEEDED(IDirect3D9Ex_CheckDeviceFormatConversion(
                 dec->d3d9_ex, D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, D3DFMT_NV12, D3DFMT_X8R8G8B8
@@ -984,6 +1110,15 @@ static void publish_latest_frame(exd_win_decoder_t *dec, AVFrame *frame, uint64_
     PostMessageW(dec->hwnd, WM_EXD_FRAME_READY, 0, 0);
 }
 
+static void win_release_pool_slot(exd_win_decoder_t *dec, int slot_idx) {
+    if (slot_idx < 0 || slot_idx >= WIN_PKT_POOL_CAP) return;
+    EnterCriticalSection(&dec->q_cs);
+    if (dec->free_top < WIN_PKT_POOL_CAP) {
+        dec->free_stack[dec->free_top++] = slot_idx;
+    }
+    LeaveCriticalSection(&dec->q_cs);
+}
+
 static DWORD WINAPI decode_thread_fn(LPVOID arg) {
     exd_win_decoder_t *dec = (exd_win_decoder_t *)arg;
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
@@ -1008,7 +1143,7 @@ static DWORD WINAPI decode_thread_fn(LPVOID arg) {
 
         if (item.is_reconfig) {
             free(dec->csd_buf);
-            dec->csd_buf = item.data;
+            dec->csd_buf = item.reconfig_csd;
             dec->csd_len = item.len;
             dec->csd_pending = (dec->csd_buf && dec->csd_len > 0);
             open_ffmpeg(dec);
@@ -1021,30 +1156,59 @@ static DWORD WINAPI decode_thread_fn(LPVOID arg) {
             continue;
         }
 
+        if (item.slot_idx < 0 || item.slot_idx >= WIN_PKT_POOL_CAP) {
+            continue;
+        }
+        win_pkt_pool_slot_t *slot = &dec->pool[item.slot_idx];
+
         if (!dec->codec_ctx && open_ffmpeg(dec) != 0) {
-            free(item.data);
+            win_release_pool_slot(dec, item.slot_idx);
             continue;
         }
 
-        uint8_t *merged = NULL;
-        const uint8_t *send_ptr = item.data;
-        size_t send_len = item.len;
-        if (dec->csd_buf && dec->csd_len > 0 &&
-            (dec->csd_pending || (item.flags & EXD_FLAG_KEYFRAME))) {
-            merged = (uint8_t *)malloc(dec->csd_len + item.len);
-            if (merged) {
-                memcpy(merged, dec->csd_buf, dec->csd_len);
-                memcpy(merged + dec->csd_len, item.data, item.len);
-                send_ptr = merged;
-                send_len = dec->csd_len + item.len;
-                dec->csd_pending = false;
-            }
+        const uint8_t *raw_data = slot->buf_ref ? slot->buf_ref->data : NULL;
+        if (!raw_data || item.len == 0) {
+            win_release_pool_slot(dec, item.slot_idx);
+            continue;
         }
+
+        bool need_csd = (dec->csd_buf && dec->csd_len > 0 &&
+                         (dec->csd_pending || (item.flags & EXD_FLAG_KEYFRAME)) &&
+                         !exd_hevc_has_vps(raw_data, item.len));
 
         uint64_t t0 = exd_now_ns();
         av_packet_unref(pkt);
-        if (av_new_packet(pkt, (int)send_len) == 0) {
-            memcpy(pkt->data, send_ptr, send_len);
+        int pkt_ready = -1;
+
+        if (need_csd) {
+            size_t total_len = dec->csd_len + item.len;
+            if (dec->merge_cap < total_len) {
+                size_t nc = (total_len + 65535u) & ~65535u;
+                uint8_t *nb = (uint8_t *)realloc(dec->merge_buf, nc);
+                if (nb) {
+                    dec->merge_buf = nb;
+                    dec->merge_cap = nc;
+                }
+            }
+            if (dec->merge_buf && dec->merge_cap >= total_len &&
+                av_new_packet(pkt, (int)total_len) == 0) {
+                memcpy(pkt->data, dec->csd_buf, dec->csd_len);
+                memcpy(pkt->data + dec->csd_len, raw_data, item.len);
+                dec->csd_pending = false;
+                pkt_ready = 0;
+            }
+        } else {
+            /* Zero-copy / zero-alloc pooled AVBufferRef fast path */
+            pkt->buf = av_buffer_ref(slot->buf_ref);
+            if (pkt->buf) {
+                pkt->data = slot->buf_ref->data;
+                pkt->size = (int)item.len;
+                dec->csd_pending = false;
+                pkt_ready = 0;
+            }
+        }
+
+        if (pkt_ready == 0) {
             pkt->pts = (int64_t)item.phone_ts_ns;
             if (avcodec_send_packet(dec->codec_ctx, pkt) == 0) {
                 while (true) {
@@ -1068,6 +1232,7 @@ static DWORD WINAPI decode_thread_fn(LPVOID arg) {
                     }
                 }
             }
+            av_packet_unref(pkt);
         }
 
         /* If legacy GPU (e.g. HD 5450) rejected HEVC HW decode, switch immediately to multi-core CPU SIMD! */
@@ -1079,14 +1244,16 @@ static DWORD WINAPI decode_thread_fn(LPVOID arg) {
             open_ffmpeg(dec);
         }
 
-        free(merged);
-        free(item.data);
+        win_release_pool_slot(dec, item.slot_idx);
     }
 
     av_packet_free(&pkt);
     close_ffmpeg(dec);
     free(dec->csd_buf);
     dec->csd_buf = NULL;
+    free(dec->merge_buf);
+    dec->merge_buf = NULL;
+    dec->merge_cap = 0;
     return 0;
 }
 
@@ -1110,6 +1277,11 @@ exd_win_decoder_t *win_decoder_create(HWND hwnd, const exd_win_config_t *cfg) {
     InitializeConditionVariable(&dec->q_cv);
     InitializeCriticalSection(&dec->slot_cs);
     InitializeCriticalSection(&dec->stats_cs);
+
+    dec->free_top = WIN_PKT_POOL_CAP;
+    for (int i = 0; i < WIN_PKT_POOL_CAP; i++) {
+        dec->free_stack[i] = i;
+    }
 
     bool ok = false;
     if (!dec->cfg.force_d3d9) {
@@ -1145,9 +1317,15 @@ void win_decoder_destroy(exd_win_decoder_t *dec) {
         CloseHandle(dec->decode_thread);
     }
     while (dec->q_count > 0) {
-        free(dec->q_ring[dec->q_head].data);
+        win_pkt_t *it = &dec->q_ring[dec->q_head];
+        if (it->is_reconfig) free(it->reconfig_csd);
         dec->q_head = (dec->q_head + 1) % WIN_PKT_QUEUE_CAP;
         dec->q_count--;
+    }
+    for (int i = 0; i < WIN_PKT_POOL_CAP; i++) {
+        if (dec->pool[i].buf_ref) {
+            av_buffer_unref(&dec->pool[i].buf_ref);
+        }
     }
     if (dec->latest_frame) av_frame_free(&dec->latest_frame);
     if (dec->hw_device_ctx) av_buffer_unref(&dec->hw_device_ctx);
@@ -1171,17 +1349,20 @@ void win_decoder_on_resize(exd_win_decoder_t *dec, int width, int height) {
 }
 
 static void win_enqueue_pkt_locked(exd_win_decoder_t *dec, const win_pkt_t *item) {
-    EnterCriticalSection(&dec->q_cs);
     if (dec->q_count == WIN_PKT_QUEUE_CAP) {
-        free(dec->q_ring[dec->q_head].data);
+        win_pkt_t evicted = dec->q_ring[dec->q_head];
         dec->q_head = (dec->q_head + 1) % WIN_PKT_QUEUE_CAP;
         dec->q_count--;
+        if (evicted.is_reconfig) {
+            free(evicted.reconfig_csd);
+        } else if (evicted.slot_idx >= 0 && dec->free_top < WIN_PKT_POOL_CAP) {
+            dec->free_stack[dec->free_top++] = evicted.slot_idx;
+        }
     }
     dec->q_ring[dec->q_tail] = *item;
     dec->q_tail = (dec->q_tail + 1) % WIN_PKT_QUEUE_CAP;
     dec->q_count++;
     WakeConditionVariable(&dec->q_cv);
-    LeaveCriticalSection(&dec->q_cs);
 }
 
 int win_decoder_configure(exd_win_decoder_t *dec,
@@ -1197,11 +1378,14 @@ int win_decoder_configure(exd_win_decoder_t *dec,
     }
     win_pkt_t item;
     memset(&item, 0, sizeof(item));
+    item.slot_idx = -1;
     item.is_reconfig = true;
     item.vcfg = *vcfg;
-    item.data = copy;
+    item.reconfig_csd = copy;
     item.len = csd_len;
+    EnterCriticalSection(&dec->q_cs);
     win_enqueue_pkt_locked(dec, &item);
+    LeaveCriticalSection(&dec->q_cs);
     return 0;
 }
 
@@ -1212,9 +1396,39 @@ int win_decoder_submit_packet(exd_win_decoder_t *dec,
                               uint64_t host_rx_ns,
                               uint16_t flags) {
     if (!dec || !data || len == 0) return -1;
-    uint8_t *copy = (uint8_t *)malloc(len);
-    if (!copy) return -1;
-    memcpy(copy, data, len);
+
+    int slot_idx = -1;
+    EnterCriticalSection(&dec->q_cs);
+    if (dec->free_top > 0) {
+        slot_idx = dec->free_stack[--dec->free_top];
+    } else if (dec->q_count > 0) {
+        win_pkt_t evicted = dec->q_ring[dec->q_head];
+        if (!evicted.is_reconfig && evicted.slot_idx >= 0) {
+            dec->q_head = (dec->q_head + 1) % WIN_PKT_QUEUE_CAP;
+            dec->q_count--;
+            slot_idx = evicted.slot_idx;
+        }
+    }
+    LeaveCriticalSection(&dec->q_cs);
+
+    if (slot_idx < 0) return -1;
+
+    win_pkt_pool_slot_t *slot = &dec->pool[slot_idx];
+    size_t needed = len + AV_INPUT_BUFFER_PADDING_SIZE;
+    if (!slot->buf_ref || slot->cap < needed || !av_buffer_is_writable(slot->buf_ref)) {
+        size_t new_cap = (needed + 65535u) & ~65535u;
+        AVBufferRef *nb = av_buffer_alloc(new_cap);
+        if (!nb) {
+            win_release_pool_slot(dec, slot_idx);
+            return -1;
+        }
+        av_buffer_unref(&slot->buf_ref);
+        slot->buf_ref = nb;
+        slot->cap = new_cap;
+    }
+
+    memcpy(slot->buf_ref->data, data, len);
+    memset(slot->buf_ref->data + len, 0, AV_INPUT_BUFFER_PADDING_SIZE);
 
     EnterCriticalSection(&dec->stats_cs);
     dec->stats.frames_received++;
@@ -1222,12 +1436,14 @@ int win_decoder_submit_packet(exd_win_decoder_t *dec,
 
     win_pkt_t item;
     memset(&item, 0, sizeof(item));
-    item.data = copy;
+    item.slot_idx = slot_idx;
     item.len = len;
     item.phone_ts_ns = phone_ts_ns;
     item.host_rx_ns = host_rx_ns;
     item.flags = flags;
+    EnterCriticalSection(&dec->q_cs);
     win_enqueue_pkt_locked(dec, &item);
+    LeaveCriticalSection(&dec->q_cs);
     return 0;
 }
 
@@ -1247,11 +1463,11 @@ int win_decoder_present_latest(exd_win_decoder_t *dec) {
 
     if (!frame) return 0;
 
+    uint64_t render_start_ns = exd_now_ns();
     bool ok = false;
     if (dec->backend == RENDER_D3D11) {
         ok = d3d11_render_frame(dec, frame);
         if (!ok) {
-            /* Automatic live hot-fallback on legacy DX11 drivers (e.g. Radeon HD 5450): D3D11 -> D3D9Ex -> GDI */
             if (dec->cfg.verbose) {
                 fprintf(stderr, "[WIN-GFX] D3D11 present failed — hot-falling back to D3D9Ex/GDI\n");
             }
@@ -1282,6 +1498,7 @@ int win_decoder_present_latest(exd_win_decoder_t *dec) {
 
     uint64_t present_ns = exd_now_ns();
     double rx_to_present = (double)(present_ns - host_rx_ns) / 1e6;
+    double swap_ms = (double)(present_ns - render_start_ns) / 1e6;
     av_frame_free(&frame);
 
     if (!ok) return 0;
@@ -1292,6 +1509,8 @@ int win_decoder_present_latest(exd_win_decoder_t *dec) {
     dec->stats.frames_presented++;
     dec->stats.avg_rx_to_present_ms = (dec->stats.avg_rx_to_present_ms == 0.0)
         ? rx_to_present : (dec->stats.avg_rx_to_present_ms * 0.9 + rx_to_present * 0.1);
+    dec->stats.avg_swap_ms = (dec->stats.avg_swap_ms == 0.0)
+        ? swap_ms : (dec->stats.avg_swap_ms * 0.9 + swap_ms * 0.1);
     dec->stats.fps = exd_fps_meter_tick(&dec->fps_meter, present_ns);
     bool update_title = (present_ns - dec->last_title_update_ns >= EXD_TITLE_INTERVAL_NS);
     if (update_title) dec->last_title_update_ns = present_ns;
@@ -1303,13 +1522,30 @@ int win_decoder_present_latest(exd_win_decoder_t *dec) {
 
     if (update_title) {
         wchar_t title[256];
-        swprintf(title, 256,
-                 L"Exynos USB Video | %ux%u | %.1f FPS | %hs | Audio %hs | Host %.2f ms",
-                 snap.width, snap.height, snap.fps, snap.backend_name,
-                 aud_snap, snap.avg_rx_to_present_ms);
+        if (snap.avg_usb_rtt_ms > 0.0) {
+            swprintf(title, 256,
+                     L"Exynos USB Video | %ux%u | %.1f FPS | %hs | Audio %hs | Host %.2f ms (dec %.2f / swap %.2f | USB %.2f ms)",
+                     snap.width, snap.height, snap.fps, snap.backend_name,
+                     aud_snap, snap.avg_rx_to_present_ms, snap.avg_decode_ms,
+                     snap.avg_swap_ms, snap.avg_usb_rtt_ms);
+        } else {
+            swprintf(title, 256,
+                     L"Exynos USB Video | %ux%u | %.1f FPS | %hs | Audio %hs | Host %.2f ms (dec %.2f / swap %.2f)",
+                     snap.width, snap.height, snap.fps, snap.backend_name,
+                     aud_snap, snap.avg_rx_to_present_ms, snap.avg_decode_ms, snap.avg_swap_ms);
+        }
         SetWindowTextW(dec->hwnd, title);
     }
     return 1;
+}
+
+void win_decoder_note_usb_rtt(exd_win_decoder_t *dec, double rtt_ms) {
+    if (!dec || rtt_ms <= 0.0 || rtt_ms > 5000.0) return;
+    EnterCriticalSection(&dec->stats_cs);
+    dec->stats.avg_usb_rtt_ms = (dec->stats.avg_usb_rtt_ms == 0.0)
+        ? rtt_ms
+        : (dec->stats.avg_usb_rtt_ms * 0.7 + rtt_ms * 0.3);
+    LeaveCriticalSection(&dec->stats_cs);
 }
 
 void win_decoder_reset_session(exd_win_decoder_t *dec) {

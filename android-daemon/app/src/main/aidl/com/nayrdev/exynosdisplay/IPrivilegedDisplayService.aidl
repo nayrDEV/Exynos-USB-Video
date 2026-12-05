@@ -23,23 +23,7 @@ interface IPrivilegedDisplayService {
     void stopMirroring() = 3;
 
     /**
-     * Injects mouse or touch MotionEvent into Display 0 (native mirrored screen).
-     * Marked oneway so high-polling-rate mouse movement never blocks the USB RX thread.
-     */
-    oneway void injectMouseEvent(
-        int action,
-        int buttons,
-        int flags,
-        int normX,
-        int normY,
-        int vscroll,
-        int hscroll,
-        int displayWidth,
-        int displayHeight
-    ) = 4;
-
-    /**
-     * Injects keyboard KeyEvent into Display 0 asynchronously.
+     * Injects keyboard KeyEvent into Display 0 / AOSP Desktop asynchronously.
      */
     oneway void injectKeyEvent(int action, int repeat, int androidKeyCode, int metaState) = 5;
 

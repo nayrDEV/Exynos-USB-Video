@@ -214,4 +214,39 @@ class ProtocolAndPoolTest {
         assertEquals(333, second.length)
         pool.releaseSlot(second)
     }
+
+    @Test
+    fun directByteBufferHeaderAndSilenceDetector() {
+        val direct = ByteBuffer.allocateDirect(64).order(ByteOrder.LITTLE_ENDIAN)
+        assertTrue(direct.isDirect)
+        Protocol.writeHeader(
+            dst = direct,
+            type = Protocol.PKT_VIDEO_FRAME,
+            flags = Protocol.FLAG_KEYFRAME,
+            seq = 7,
+            payloadLen = 65432,
+            timestampNs = 11223344556677L
+        )
+        Protocol.patchSeq(direct, 999)
+
+        val arr = ByteArray(Protocol.HEADER_SIZE)
+        direct.position(0)
+        direct.get(arr, 0, Protocol.HEADER_SIZE)
+        val parsed = Protocol.parseHeader(arr, 0)
+        assertNotNull(parsed)
+        assertEquals(Protocol.PKT_VIDEO_FRAME, parsed!!.type)
+        assertEquals(Protocol.FLAG_KEYFRAME, parsed.flags)
+        assertEquals(999, parsed.seq)
+        assertEquals(65432, parsed.payloadLen)
+        assertEquals(11223344556677L, parsed.timestampNs)
+
+        // Zero-allocation silence detector (10ms LPCM chunks)
+        val zeros = ByteArray(3840)
+        assertTrue(Protocol.isSilentPcmChunk(zeros, zeros.size))
+        zeros[3839] = 1
+        assertFalse(Protocol.isSilentPcmChunk(zeros, zeros.size))
+        zeros[3839] = 0
+        zeros[123] = -1
+        assertFalse(Protocol.isSilentPcmChunk(zeros, zeros.size))
+    }
 }

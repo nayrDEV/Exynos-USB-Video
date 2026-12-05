@@ -318,6 +318,13 @@ class MirrorForegroundService : Service() {
                                 phoneScreenOff = false
                             )
                         }
+                        // Live-switch USB audio precision: 16-bit LPCM (1.54 Mbps) in Performance Mode
+                        // vs 32-bit IEEE Float (3.07 Mbps) in Normal Mode without interrupting video
+                        val aoa = transport
+                        if (aoa != null && configuredAudioRoute == Protocol.AUDIO_ROUTE_USB_PC) {
+                            startAudioPipeline(priv, aoa)
+                            try { priv.setAudioOutputRoute(Protocol.AUDIO_ROUTE_USB_PC) } catch (_: Throwable) {}
+                        }
                         activeDisplayInfo?.let { updateActiveNotification(it) }
                     } else {
                         currentState = currentState.copy(
@@ -466,19 +473,6 @@ class MirrorForegroundService : Service() {
         }
 
         val aoa = UsbAoaTransport(usbManager, accessory, object : UsbAoaTransport.Listener {
-            override fun onMouseInput(
-                action: Int, buttons: Int, flags: Int, x: Int, y: Int, vscroll: Int, hscroll: Int
-            ) {
-                if (isSwitchingMode) return
-                val cur = activeDisplayInfo ?: return
-                try {
-                    shizukuBridge.service?.injectMouseEvent(
-                        action, buttons, flags, x, y, vscroll, hscroll, cur.width, cur.height
-                    )
-                } catch (_: Throwable) {
-                }
-            }
-
             override fun onKeyInput(action: Int, repeat: Int, androidKeyCode: Int, metaState: Int) {
                 if (isSwitchingMode) return
                 try {
@@ -710,7 +704,10 @@ class MirrorForegroundService : Service() {
             val readEnd = pipe[0]
             val writeEnd = pipe[1]
 
-            val rc = priv.startAudioCapture(writeEnd, true)
+            // Performance Mode uses 16-bit LPCM (1.54 Mbps — half audio USB & RAM copy overhead);
+            // Normal Mode uses 32-bit IEEE Float Studio Lossless (3.07 Mbps).
+            val preferFloat = !configuredPerformanceMode
+            val rc = priv.startAudioCapture(writeEnd, preferFloat)
             // Parent process closes its copy of writeEnd so EOF propagates cleanly
             try { writeEnd.close() } catch (_: Throwable) {}
 
@@ -751,11 +748,22 @@ class MirrorForegroundService : Service() {
                     lastAudioConfigPayload = cfgBuf.copyOf()
                     aoa.sendAudioConfig(cfgBuf)
 
-                    // 2. Forward every 5ms uncompressed LPCM stereo chunk immediately over USB Bulk IN
+                    // 2. Forward 10ms uncompressed LPCM stereo chunks over USB Bulk IN with
+                    // zero-packet silence skip (100ms hangover prevents cut-off clicks & saves 100% idle audio USB I/O)
                     val pcmBuf = ByteArray(chunkBytes)
+                    var consecutiveSilentChunks = 0
+                    val silenceHangoverChunks = 10 // 10 * 10ms = 100ms trailing tail
                     while (audioPipeRunning.get()) {
                         if (!readFully(inp, pcmBuf, chunkBytes)) {
                             break
+                        }
+                        if (Protocol.isSilentPcmChunk(pcmBuf, chunkBytes)) {
+                            if (consecutiveSilentChunks >= silenceHangoverChunks) {
+                                continue
+                            }
+                            consecutiveSilentChunks++
+                        } else {
+                            consecutiveSilentChunks = 0
                         }
                         aoa.sendAudioFrame(pcmBuf, 0, chunkBytes, SystemClock.elapsedRealtimeNanos())
                     }

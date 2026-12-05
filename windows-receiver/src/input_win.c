@@ -5,11 +5,16 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <windowsx.h>
 #include <xinput.h>
 
 typedef DWORD (WINAPI *PFN_XInputGetState)(DWORD, XINPUT_STATE *);
 
+/*
+ * Ultra-lightweight Windows input handler (v0.4.0):
+ *   - PC Mouse & Touch forwarding REMOVED (zero motion polling, zero Bulk OUT churn).
+ *   - Event-driven PC Keyboard (0 packets/s when idle) + local window hotkeys.
+ *   - Passive XInput -> AOA 2.0 Kernel HID Gamepad (dormant 1 Hz probe when unplugged).
+ */
 struct exd_win_input {
     HWND               hwnd;
     exd_win_config_t   cfg;
@@ -17,12 +22,6 @@ struct exd_win_input {
     exd_aoa_device_t  *aoa_dev;
     exd_usb_stream_t  *stream;
     exd_win_decoder_t *dec;
-
-    bool               touch_mouse;
-    uint8_t            mouse_buttons;
-    uint64_t           last_motion_tx_ns;
-    int                last_motion_x;
-    int                last_motion_y;
 
     /* XInput dynamic loader (xinput1_4.dll -> Win7 built-in xinput9_1_0.dll) */
     HMODULE            mod_xinput;
@@ -41,44 +40,44 @@ static uint32_t vk_to_android(WPARAM vk, LPARAM lp) {
     if (vk >= VK_F1 && vk <= VK_F12) return (uint32_t)(AKEY_F1 + (vk - VK_F1));
 
     switch (vk) {
-        case VK_RETURN:     return AKEY_ENTER;
-        case VK_ESCAPE:     return AKEY_ESCAPE;
-        case VK_BACK:       return AKEY_DEL;
-        case VK_TAB:        return AKEY_TAB;
-        case VK_SPACE:      return AKEY_SPACE;
-        case VK_OEM_MINUS:  return AKEY_MINUS;
-        case VK_OEM_PLUS:   return AKEY_EQUALS;
-        case VK_OEM_4:      return AKEY_LEFT_BRACKET;
-        case VK_OEM_6:      return AKEY_RIGHT_BRACKET;
-        case VK_OEM_5:      return AKEY_BACKSLASH;
-        case VK_OEM_1:      return AKEY_SEMICOLON;
-        case VK_OEM_7:      return AKEY_APOSTROPHE;
-        case VK_OEM_3:      return AKEY_GRAVE;
-        case VK_OEM_COMMA:  return AKEY_COMMA;
-        case VK_OEM_PERIOD: return AKEY_PERIOD;
-        case VK_OEM_2:      return AKEY_SLASH;
-        case VK_CAPITAL:    return AKEY_CAPS_LOCK;
-        case VK_INSERT:     return AKEY_INSERT;
-        case VK_HOME:       return AKEY_MOVE_HOME;
-        case VK_PRIOR:      return AKEY_PAGE_UP;
-        case VK_DELETE:     return AKEY_FORWARD_DEL;
-        case VK_END:        return AKEY_MOVE_END;
-        case VK_NEXT:       return AKEY_PAGE_DOWN;
-        case VK_UP:         return AKEY_DPAD_UP;
-        case VK_DOWN:       return AKEY_DPAD_DOWN;
-        case VK_LEFT:       return AKEY_DPAD_LEFT;
-        case VK_RIGHT:      return AKEY_DPAD_RIGHT;
-        case VK_CONTROL:    return ext ? AKEY_CTRL_RIGHT : AKEY_CTRL_LEFT;
-        case VK_LCONTROL:   return AKEY_CTRL_LEFT;
-        case VK_RCONTROL:   return AKEY_CTRL_RIGHT;
-        case VK_SHIFT:      return (MapVirtualKeyW((UINT)((lp >> 16) & 0xFF), MAPVK_VSC_TO_VK_EX) == VK_RSHIFT)
-                                   ? AKEY_SHIFT_RIGHT : AKEY_SHIFT_LEFT;
-        case VK_MENU:       return ext ? AKEY_ALT_RIGHT : AKEY_ALT_LEFT;
-        case VK_LWIN:       return AKEY_META_LEFT;
-        case VK_RWIN:       return AKEY_META_RIGHT;
+        case VK_RETURN:       return AKEY_ENTER;
+        case VK_ESCAPE:       return AKEY_ESCAPE;
+        case VK_BACK:         return AKEY_DEL;
+        case VK_TAB:          return AKEY_TAB;
+        case VK_SPACE:        return AKEY_SPACE;
+        case VK_OEM_MINUS:    return AKEY_MINUS;
+        case VK_OEM_PLUS:     return AKEY_EQUALS;
+        case VK_OEM_4:        return AKEY_LEFT_BRACKET;
+        case VK_OEM_6:        return AKEY_RIGHT_BRACKET;
+        case VK_OEM_5:        return AKEY_BACKSLASH;
+        case VK_OEM_1:        return AKEY_SEMICOLON;
+        case VK_OEM_7:        return AKEY_APOSTROPHE;
+        case VK_OEM_3:        return AKEY_GRAVE;
+        case VK_OEM_COMMA:    return AKEY_COMMA;
+        case VK_OEM_PERIOD:   return AKEY_PERIOD;
+        case VK_OEM_2:        return AKEY_SLASH;
+        case VK_CAPITAL:      return AKEY_CAPS_LOCK;
+        case VK_INSERT:       return AKEY_INSERT;
+        case VK_HOME:         return AKEY_MOVE_HOME;
+        case VK_PRIOR:        return AKEY_PAGE_UP;
+        case VK_DELETE:       return AKEY_FORWARD_DEL;
+        case VK_END:          return AKEY_MOVE_END;
+        case VK_NEXT:         return AKEY_PAGE_DOWN;
+        case VK_UP:           return AKEY_DPAD_UP;
+        case VK_DOWN:         return AKEY_DPAD_DOWN;
+        case VK_LEFT:         return AKEY_DPAD_LEFT;
+        case VK_RIGHT:        return AKEY_DPAD_RIGHT;
+        case VK_CONTROL:      return ext ? AKEY_CTRL_RIGHT : AKEY_CTRL_LEFT;
+        case VK_LCONTROL:     return AKEY_CTRL_LEFT;
+        case VK_RCONTROL:     return AKEY_CTRL_RIGHT;
+        case VK_SHIFT:        return (MapVirtualKeyW((UINT)((lp >> 16) & 0xFF), MAPVK_VSC_TO_VK_EX) == VK_RSHIFT)
+                                     ? AKEY_SHIFT_RIGHT : AKEY_SHIFT_LEFT;
+        case VK_MENU:         return ext ? AKEY_ALT_RIGHT : AKEY_ALT_LEFT;
+        case VK_LWIN:         return AKEY_META_LEFT;
+        case VK_RWIN:         return AKEY_META_RIGHT;
         case VK_BROWSER_BACK: return AKEY_BACK;
         case VK_BROWSER_HOME: return AKEY_HOME;
-        default:            return AKEY_UNKNOWN;
+        default:              return AKEY_UNKNOWN;
     }
 }
 
@@ -94,45 +93,6 @@ static uint32_t current_android_metastate(void) {
         m |= AMETA_META_ON;
     }
     return m;
-}
-
-static uint8_t win_mouse_btn_mask(UINT msg, WPARAM wp) {
-    switch (msg) {
-        case WM_LBUTTONDOWN:
-        case WM_LBUTTONUP:   return EXD_MOUSE_BTN_LEFT;
-        case WM_RBUTTONDOWN:
-        case WM_RBUTTONUP:   return EXD_MOUSE_BTN_RIGHT;
-        case WM_MBUTTONDOWN:
-        case WM_MBUTTONUP:   return EXD_MOUSE_BTN_MIDDLE;
-        case WM_XBUTTONDOWN:
-        case WM_XBUTTONUP:
-            return (GET_XBUTTON_WPARAM(wp) == XBUTTON1) ? EXD_MOUSE_BTN_BACK : EXD_MOUSE_BTN_FORWARD;
-        default:
-            return 0;
-    }
-}
-
-static void send_mouse(exd_win_input_t *inp, uint8_t action, int cx, int cy, int32_t vs, int32_t hs) {
-    EnterCriticalSection(&inp->cs);
-    exd_usb_stream_t *stream = inp->stream;
-    exd_win_decoder_t *dec = inp->dec;
-    LeaveCriticalSection(&inp->cs);
-    if (!stream || !dec) return;
-
-    exd_viewport_t vp;
-    win_decoder_get_viewport(dec, &vp);
-    int32_t nx = 0, ny = 0;
-    if (!exd_map_viewport_norm(&vp, cx, cy, &nx, &ny)) return;
-
-    exd_hid_mouse_t pkt;
-    pkt.action  = action;
-    pkt.buttons = inp->mouse_buttons;
-    pkt.flags   = (uint16_t)(EXD_MOUSE_FLAG_ABS | (inp->touch_mouse ? EXD_MOUSE_FLAG_TOUCH : 0u));
-    pkt.x       = nx;
-    pkt.y       = ny;
-    pkt.vscroll = vs;
-    pkt.hscroll = hs;
-    usb_stream_send_packet(stream, EXD_PKT_HID_MOUSE, EXD_FLAG_NONE, &pkt, sizeof(pkt));
 }
 
 static uint8_t xinput_dpad_to_hat(WORD w) {
@@ -174,7 +134,6 @@ static DWORD WINAPI xinput_poll_thread(LPVOID arg) {
             r.buttons = b;
             r.hat = xinput_dpad_to_hat(w);
             r.lx = st.Gamepad.sThumbLX;
-            /* Invert Y axis: XInput +Y is up, HID/Android +Y is down */
             r.ly = (st.Gamepad.sThumbLY == -32768) ? 32767 : (int16_t)(-st.Gamepad.sThumbLY);
             r.rx = st.Gamepad.sThumbRX;
             r.ry = (st.Gamepad.sThumbRY == -32768) ? 32767 : (int16_t)(-st.Gamepad.sThumbRY);
@@ -194,7 +153,7 @@ static DWORD WINAPI xinput_poll_thread(LPVOID arg) {
         }
         LeaveCriticalSection(&inp->cs);
 
-        Sleep(connected ? 4 : 250); /* 250 Hz active polling, 4 Hz idle detection */
+        Sleep(connected ? 4 : 1000); /* 250 Hz active polling, 1 Hz dormant idle detection */
     }
     return 0;
 }
@@ -205,12 +164,10 @@ exd_win_input_t *win_input_create(HWND hwnd, const exd_win_config_t *cfg) {
     inp->hwnd = hwnd;
     if (cfg) {
         inp->cfg = *cfg;
-        inp->touch_mouse = cfg->touch_mouse;
     }
     inp->pad_state.hat = 8;
     InitializeCriticalSection(&inp->cs);
 
-    /* Load XInput dynamically: Win8/10/11 -> Win7 built-in xinput9_1_0.dll */
     inp->mod_xinput = LoadLibraryW(L"xinput1_4.dll");
     if (!inp->mod_xinput) inp->mod_xinput = LoadLibraryW(L"xinput9_1_0.dll");
     if (inp->mod_xinput) {
@@ -229,7 +186,7 @@ void win_input_destroy(exd_win_input_t *inp) {
     if (!inp) return;
     atomic_store(&inp->pad_running, false);
     if (inp->pad_thread) {
-        WaitForSingleObject(inp->pad_thread, 1000);
+        WaitForSingleObject(inp->pad_thread, 1500);
         CloseHandle(inp->pad_thread);
     }
     win_input_unbind_session(inp);
@@ -259,7 +216,6 @@ void win_input_unbind_session(exd_win_input_t *inp) {
     inp->aoa_dev = NULL;
     inp->stream = NULL;
     inp->pad_connected = false;
-    inp->last_motion_tx_ns = 0;
     LeaveCriticalSection(&inp->cs);
 }
 
@@ -299,10 +255,6 @@ bool win_input_handle_msg(exd_win_input_t *inp,
                     LeaveCriticalSection(&inp->cs);
                     return true;
                 }
-                if (rctrl && wp == 'T') {
-                    inp->touch_mouse = !inp->touch_mouse;
-                    return true;
-                }
                 if (rctrl && wp == 'Q') {
                     if (out_quit) *out_quit = true;
                     return true;
@@ -326,55 +278,6 @@ bool win_input_handle_msg(exd_win_input_t *inp,
                 return true;
             }
             return false;
-        }
-
-        case WM_MOUSEMOVE: {
-            int x = GET_X_LPARAM(lp), y = GET_Y_LPARAM(lp);
-            uint8_t act = (inp->mouse_buttons != 0) ? EXD_MOUSE_MOVE : EXD_MOUSE_HOVER;
-            if (!inp->touch_mouse || inp->mouse_buttons != 0) {
-                uint64_t now = exd_now_ns();
-                if ((x != inp->last_motion_x || y != inp->last_motion_y) &&
-                    (now - inp->last_motion_tx_ns >= 2000000ULL)) {
-                    inp->last_motion_x = x;
-                    inp->last_motion_y = y;
-                    inp->last_motion_tx_ns = now;
-                    send_mouse(inp, act, x, y, 0, 0);
-                }
-            }
-            return true;
-        }
-
-        case WM_LBUTTONDOWN:
-        case WM_RBUTTONDOWN:
-        case WM_MBUTTONDOWN:
-        case WM_XBUTTONDOWN: {
-            inp->last_motion_tx_ns = 0;
-            SetCapture(inp->hwnd);
-            inp->mouse_buttons |= win_mouse_btn_mask(msg, wp);
-            send_mouse(inp, EXD_MOUSE_DOWN, GET_X_LPARAM(lp), GET_Y_LPARAM(lp), 0, 0);
-            return true;
-        }
-
-        case WM_LBUTTONUP:
-        case WM_RBUTTONUP:
-        case WM_MBUTTONUP:
-        case WM_XBUTTONUP: {
-            inp->last_motion_tx_ns = 0;
-            inp->mouse_buttons &= (uint8_t)~win_mouse_btn_mask(msg, wp);
-            if (inp->mouse_buttons == 0) ReleaseCapture();
-            send_mouse(inp, EXD_MOUSE_UP, GET_X_LPARAM(lp), GET_Y_LPARAM(lp), 0, 0);
-            return true;
-        }
-
-        case WM_MOUSEWHEEL:
-        case WM_MOUSEHWHEEL: {
-            inp->last_motion_tx_ns = 0;
-            POINT pt = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
-            ScreenToClient(inp->hwnd, &pt);
-            int32_t delta = (int32_t)GET_WHEEL_DELTA_WPARAM(wp);
-            if (msg == WM_MOUSEWHEEL) send_mouse(inp, EXD_MOUSE_SCROLL, pt.x, pt.y, delta, 0);
-            else                      send_mouse(inp, EXD_MOUSE_SCROLL, pt.x, pt.y, 0, delta);
-            return true;
         }
 
         default:

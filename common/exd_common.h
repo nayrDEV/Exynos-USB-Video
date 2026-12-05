@@ -15,6 +15,36 @@ extern "C" {
 /* Monotonic clock helper (nanoseconds) — implemented per platform */
 uint64_t exd_now_ns(void);
 
+/*
+ * Fast Annex-B HEVC VPS detector (NAL unit type 32 = 0x40 >> 1).
+ * Scans the start of an IDR/keyframe access unit so the PC decoder skips
+ * redundant malloc + 2x memcpy CSD prepending when the encoder already
+ * prepended VPS/SPS/PPS inline (prepend-sps-pps-to-idr-frames=1).
+ */
+static inline bool exd_hevc_has_vps(const uint8_t *buf, size_t len) {
+    if (!buf || len < 5u) return false;
+    size_t limit = (len < 64u) ? len : 64u;
+    size_t i = 0;
+    while (i + 3u < limit) {
+        if (buf[i] == 0u && buf[i + 1u] == 0u) {
+            size_t nal_off = 0;
+            if (buf[i + 2u] == 1u) {
+                nal_off = i + 3u;
+            } else if (i + 4u < limit && buf[i + 2u] == 0u && buf[i + 3u] == 1u) {
+                nal_off = i + 4u;
+            }
+            if (nal_off > 0u && nal_off < len) {
+                uint8_t nal_type = (uint8_t)((buf[nal_off] >> 1) & 0x3Fu);
+                if (nal_type == 32u) return true;
+                i = nal_off + 1u;
+                continue;
+            }
+        }
+        i++;
+    }
+    return false;
+}
+
 /* High-precision sliding-window FPS meter (500 ms window, 250 ms title refresh — 2x faster & smoother) */
 #define EXD_FPS_RING_CAP       256u
 #define EXD_FPS_RING_MASK      (EXD_FPS_RING_CAP - 1u)

@@ -1,14 +1,13 @@
-# Exynos USB Video (`v0.3.0`)
+# Exynos USB Video (`v0.4.0`)
 
 Espelhamento de vídeo **ultra-low latency** + **Modo Desktop AOSP nativo (`1920×1080 @ 120 Hz`)** + **áudio Studio Lossless** via **USB 2.0 (480 Mbps)** criado exclusivamente para smartphones **Samsung Galaxy com SoC Exynos e GPU AMD RDNA Xclipse** (ex.: **Galaxy A55 / Exynos 1480 / Xclipse 530**, **A56 / Exynos 1580 / Xclipse 540**) que não possuem saída de vídeo USB-C (DisplayPort Alt Mode / USB 3.x) nem Samsung DeX nativo.
 
-> **Novidades da versão `v0.3.0` (ver [CHANGELOG.md](CHANGELOG.md)):**
-> - **Modo Desktop AOSP do Google nativo completo (`1920×1080 @ 200 DPI @ 120 Hz`, zero root):** janelas desktop reais com barra superior (`minimizar / maximizar / fechar`), aplicativos abertos na barra de tarefas, zero teclado na tela (IME oculto), botão **`✕ Fechar`** flutuante para fechar o menu `|||` (Recents) com qualquer mouse, **mini-janela `Sobreposição` 100% oculta na tela do celular**, celular travado no menu do app e roteamento automático de mouses Bluetooth/USB externos.
-> - **Trava rígida `120 Hz Fixo` / `60 Hz Fixo` + Economia Adaptativa OFF automática + Pacer de FPS constante:** nunca mais cai para `60 Hz` ou `2 FPS` no desktop, com restauração automática de todas as chaves do sistema ao desconectar.
-> - **`⚡ Modo Performance (Emulador)` (1 toque ao vivo):** desliga o pacer de FPS (a GPU Xclipse 530 só compõe frames reais de emuladores como `Xenolith`, `ARMSX2`, `ARMSX3` e `Lime3DS`), apaga a tela AMOLED do celular (0% burn-in e menos calor) e zera o uso de CPU/GPU da interface do app (`0,0%` no `MainActivity`).
-> - **Bitrate padrão `120 Mbps` VBR + baixa latência:** fila TX ultra-curta (`4` slots) sem espiral de IDR, áudio `48 kHz 32-bit Float LPCM` em chunks de `10 ms` (metade das syscalls), mouse PC a **`500 Hz` (`2 ms`)** e barra de título Linux com telemetria **`Host (dec / swap | USB RTT)`**.
-> - **Receptores C11 puros:** **Linux AppImage (`VA-API + EGL DMA-BUF`)** e **Windows 7 SP1–11 `.exe`** standalone com diagnóstico WinUSB/Zadig e cascata `D3D11 → D3D9Ex → GDI` para GPUs antigas.
-> - **Zero Root no Android** — usa apenas **Shizuku (`uid=2000`)** com verificação estrita de hardware Exynos + Xclipse.
+> **Novidades da versão `v0.4.0` (ver [CHANGELOG.md](CHANGELOG.md)):**
+> - **Latência de Host no Linux derrubada de `5,10 ms` para `0,44 ms` (`swap 0,12 ms` — 34× mais rápido!):** cache persistente de `VASurfaceID → EGLImageKHR` DMA-BUF, protocolo Wayland **`wp_tearing_control_v1` (ASYNC)** nativo para KWin/Sway/Hyprland e eliminação de `glClear()` redundante em tela cheia.
+> - **Windows 7 SP1–11 Ultra-Low-Latency (`D3D11 → D3D9Ex → GDI`):** `SetMaximumFrameLatency(1)` em D3D11/D3D9Ex, `IDXGISwapChain2` waitable em Win10/11, cache de `ID3D11VideoProcessorInputView` e telemetria `Host (dec / swap | USB RTT)` na barra de título.
+> - **Transporte USB AOA 2.0 Direct-Syscall (`DirectByteBuffer` + `Os.write`) + Pool Zero-Alloc no PC:** elimina o fatiamento de `8 KiB` e cópias JNI do `FileOutputStream` no Android, alinha ao `BULK_BUFFER_SIZE = 16 KiB` do kernel, adiciona ring pool `AVBufferRef` zero-alloc, detector `exd_hevc_has_vps()`, fast-path single-URB `12 × 32 KiB` e tuning hardware Exynos MFC (`disable-dfr=1`, `ref-pframes=1`, `weighted-prediction=0` → **`119,9 FPS | 0,07 Mbps`**).
+> - **Alívio real para Emuladores + Fim do overhead de Mouse/Touch via PC:** removido encaminhamento de mouse/touch pelo PC (0 polling, 0 Binder IPC no Android; mouses/controles Bluetooth/USB conectados ao celular seguem com roteamento nativo), áudio USB com **silence-skip (`0` pacotes no silêncio)** e troca automática para **`16-bit LPCM` (`1,54 Mbps`)** no **`⚡ Modo Performance`** (mantendo **`1080p HEVC 120 Mbps`** e **`32-bit Float`** no modo normal).
+> - **Modo Desktop AOSP do Google nativo (`1920×1080 @ 200 DPI @ 120 Hz`, zero root)** + trava rígida **`120 Hz / 60 Hz Fixo`** + **Economia Adaptativa OFF** + **Zero Root (apenas Shizuku `uid=2000`)**.
 
 ---
 

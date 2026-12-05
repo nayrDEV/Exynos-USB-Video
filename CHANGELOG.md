@@ -2,6 +2,41 @@
 
 Todas as mudanças notáveis deste projeto são documentadas neste arquivo.
 
+## [v0.4.0] — 2026-12-05
+
+### Ultra-Baixa Latência no Linux & Windows (`Host 5,10 ms → 0,44 ms` medido!)
+- **Receptor Linux (`decoder_vaapi.c`) — `swap` caiu de `4,12 ms` para `0,12 ms` (34× mais rápido!):**
+  - **Cache persistente `VASurfaceID → EGLImageKHR + GLuint` (32 entradas):** elimina `av_hwframe_map(DRM_PRIME)`, `drmPrimeHandleToFD`, `eglCreateImageKHR`, `eglDestroyImageKHR` e `close(fd)` repetidos 120–240×/s no driver AMD `radeonsi`. Invalidação automática em troca de resolução/pool.
+  - **Protocolo nativo Wayland `wp_tearing_control_v1` via `dlopen("libwayland-client.so.0")`:** ativa apresentação imediata assíncrona (`WP_TEARING_CONTROL_V1_PRESENTATION_HINT_ASYNC`) no KWin/Wayland (onde SDL2 2.32 + Mesa EGL ainda não enviam tearing hint), com fallback 100% seguro em X11/outros compositors.
+  - **Eliminação de `glClear()` desnecessário** quando o vídeo preenche 100% do drawable (16:9 em tela cheia).
+  - **Medição real no hardware (AMD Radeon Renoir + CachyOS KWin Wayland, 1080p @ 120 FPS):** `Host TOTAL = 0,44 ms` (`dec 0,23–0,24 ms`, `swap 0,12 ms`, `240/240` frames, `0` skipped) tanto em janela quanto em tela cheia!
+- **Receptor Windows 7 SP1–11 (`decoder_win.c`) — Paridade completa com H6 intacto:**
+  - **`IDXGIDevice1::SetMaximumFrameLatency(1)`** no D3D11 (reduz fila padrão de 3 frames do DWM → 1 frame em Win7–11) + **`DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT`** + **`IDXGISwapChain2::SetMaximumFrameLatency(1)`** dinâmico em Win8.1/10/11 (fallback automático em Win7 limpo).
+  - **`IDirect3DDevice9Ex::SetMaximumFrameLatency(1)`** no fallback D3D9Ex.
+  - **Cache de `ID3D11VideoProcessorInputView`** por `(texture, array_slice)` (32 entradas): elimina 120 alocações/liberações COM por segundo no D3D11VA.
+  - **Telemetria ao vivo completa na barra de título Windows:** `Host X ms (dec / swap | USB RTT)` igual ao Linux.
+
+### Pipeline Zero-Copy & Zero-Allocation (PC + Android Caminho A)
+- **Android — Transporte USB AOA 2.0 Direct-Syscall (`UsbAoaTransport.kt`):**
+  - Substituído `FileOutputStream.write(ByteArray)` (que fatiava escritas em chunks de `8 KiB` e fazia cópia dupla Heap → buffer JNI) por **pool off-heap de `DirectByteBuffer` + `android.system.Os.write(fd, directBuf)`** direto no kernel `f_accessory` (alinhado ao `BULK_BUFFER_SIZE = 16 KiB`), com cópia nativa direta do `DirectByteBuffer` do `MediaCodec`, preservando isolamento de pools **Bug B1** e pad curto de 512 B **H5**.
+- **Android — Tuning Hardware Exynos MFC (`HevcLowLatencyEncoder.kt`):**
+  - Consulta dinâmica de `supportedVendorParameters` no `c2.exynos.hevc.encoder` ativando as chaves validadas no silício do Galaxy A55: `disable-dfr=1` (sem queda dinâmica de FPS no MFC), `ref-pframes=1` (menor banda DPB/latência) e `weighted-prediction=0` (encode mais rápido) — elevando o teste CFR estático no A55 para **`119,9 FPS | 0,07 Mbps`**! *(Mantendo **HEVC 1080p @ 120 Mbps** intacto; `llwfd-mode=1` verificado e evitado por exigir HWC writeback exclusivo.)*
+- **Receptores Linux & Windows — Ring Pool Zero-Alloc (`usb_stream.c` / `usb_stream_win.c` + decoders):**
+  - **Pool `AVBufferRef` pré-alocado (`PKT_POOL_CAP = 12`):** zero `malloc`/`free` por frame e zero cópia dupla entre a fila RX e `avcodec_send_packet()`.
+  - **Detector rápido Annex-B VPS (`exd_hevc_has_vps()` em `common/exd_common.h`):** elimina `malloc` + `2× memcpy` extras nos keyframes IDR quando o Android já inclui VPS/SPS/PPS inline.
+  - **Bulk IN `12 × 32 KiB` + fast-path zero-copy single-URB** (despacha pacotes contíguos direto do URB sem copiar para `payload_buf`) + **pool pré-alocado de 8 transfers Bulk OUT** (zero `malloc`/`libusb_alloc_transfer` por pacote).
+
+### Alívio para Emuladores & Remoção do Controle Mouse/Touch pelo PC
+- **Removido controle de Mouse e Touch pelo PC (`input_forwarder.c`, `input_win.c`, `UsbAoaTransport.kt`, `MirrorForegroundService.kt`, `PrivilegedDisplayService.kt`, `IPrivilegedDisplayService.aidl`):**
+  - Eliminados polling de mouse a `500 Hz`, pacotes `EXD_PKT_HID_MOUSE`, modo `-t/--touch-mouse` (`RightCtrl+T`) e toda a carga de Binder IPC `injectMouseEvent` no Android (mouse/controle Bluetooth/USB no celular continuam com roteamento nativo para o Desktop!).
+  - Mantidos apenas atalhos locais da janela (`F11`/`RightCtrl+F/B/R/Q`), teclado PC leve orientado a eventos (`0` pacotes/s parado) e Gamepad AOA HID passivo.
+- **Áudio USB inteligente (`MirrorForegroundService.kt` + `Protocol.isSilentPcmChunk`):**
+  - **Zero-packet silence skip (hangover de `100 ms`):** pula 100% dos pacotes USB/cópias de áudio quando há silêncio digital puro (acorda em `0 ms` no primeiro sample).
+  - **`⚡ Modo Performance (Emulador)` alterna áudio USB ao vivo para `16-bit 48 kHz LPCM` (`1,54 Mbps` — metade da banda/cópias)** mantendo **`32-bit Float Studio Lossless` (`3,07 Mbps`)** no modo normal, sempre em **1080p HEVC nativo**.
+- **Documentado Roadmap do Caminho B** ([acoes/roadmap-transporte-ncm.md](acoes/roadmap-transporte-ncm.md)) para futuro transporte USB NCM (`280–335 Mbps`).
+
+---
+
 ## [v0.3.0] — 2026-12-05
 
 ### Adicionado

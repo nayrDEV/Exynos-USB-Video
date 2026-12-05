@@ -83,7 +83,6 @@ class PrivilegedDisplayService : IPrivilegedDisplayService.Stub {
 
     private val appContext: Context?
     private val lock = Any()
-    private val inputLock = Any()
 
     private var activeVirtualDisplay: VirtualDisplay? = null
     private var activeSurfaceControlToken: IBinder? = null
@@ -101,13 +100,8 @@ class PrivilegedDisplayService : IPrivilegedDisplayService.Stub {
     private var inputManagerObj: Any? = null
     private var injectInputMethod: Method? = null
     private var setDisplayIdMethod: Method? = null
-    private var setActionButtonMethod: Method? = null
     private var addUniqueIdAssocMethod: Method? = null
     private var removeUniqueIdAssocMethod: Method? = null
-    private var mouseDownTimeMs: Long = 0L
-    private var lastMouseButtonState: Int = 0
-    private val reusablePointerProps = arrayOf(MotionEvent.PointerProperties().apply { id = 0 })
-    private val reusablePointerCoords = arrayOf(MotionEvent.PointerCoords())
 
     @Volatile
     private var activeTargetDisplayId: Int = Display.DEFAULT_DISPLAY
@@ -219,11 +213,6 @@ class PrivilegedDisplayService : IPrivilegedDisplayService.Stub {
             )
             setDisplayIdMethod = try {
                 InputEvent::class.java.getMethod("setDisplayId", Int::class.javaPrimitiveType)
-            } catch (_: Throwable) {
-                null
-            }
-            setActionButtonMethod = try {
-                MotionEvent::class.java.getMethod("setActionButton", Int::class.javaPrimitiveType)
             } catch (_: Throwable) {
                 null
             }
@@ -1426,172 +1415,7 @@ class PrivilegedDisplayService : IPrivilegedDisplayService.Stub {
             activeSurfaceControlToken = null
         }
         activeTargetDisplayId = Display.DEFAULT_DISPLAY
-        synchronized(inputLock) {
-            mouseDownTimeMs = 0L
-            lastMouseButtonState = 0
-        }
         restoreAospDesktopSettingsLocked()
-    }
-
-    override fun injectMouseEvent(
-        action: Int,
-        buttons: Int,
-        flags: Int,
-        normX: Int,
-        normY: Int,
-        vscroll: Int,
-        hscroll: Int,
-        displayWidth: Int,
-        displayHeight: Int
-    ) {
-        val im = inputManagerObj ?: return
-        val inject = injectInputMethod ?: return
-
-        val now = SystemClock.uptimeMillis()
-        val px = (normX.coerceIn(0, 65535) / 65535.0f) * displayWidth.coerceAtLeast(1)
-        val py = (normY.coerceIn(0, 65535) / 65535.0f) * displayHeight.coerceAtLeast(1)
-
-        val asTouch = (flags and Protocol.MOUSE_FLAG_TOUCH) != 0
-        val source = if (asTouch) InputDevice.SOURCE_TOUCHSCREEN else InputDevice.SOURCE_MOUSE
-        val toolType = if (asTouch) MotionEvent.TOOL_TYPE_FINGER else MotionEvent.TOOL_TYPE_MOUSE
-
-        val buttonState = buildAndroidButtonState(buttons)
-        synchronized(inputLock) {
-            val motionAction = when (action) {
-                Protocol.MOUSE_DOWN -> {
-                    mouseDownTimeMs = now
-                    MotionEvent.ACTION_DOWN
-                }
-                Protocol.MOUSE_UP -> MotionEvent.ACTION_UP
-                Protocol.MOUSE_MOVE -> MotionEvent.ACTION_MOVE
-                Protocol.MOUSE_SCROLL -> MotionEvent.ACTION_SCROLL
-                Protocol.MOUSE_HOVER -> MotionEvent.ACTION_HOVER_MOVE
-                else -> return
-            }
-
-            if (asTouch && (motionAction == MotionEvent.ACTION_HOVER_MOVE || motionAction == MotionEvent.ACTION_SCROLL)) {
-                return
-            }
-
-            // Reuse pre-allocated pointer descriptors (zero GC allocations during mouse motion)
-            val prop = reusablePointerProps[0]
-            prop.id = 0
-            prop.toolType = toolType
-
-            val coord = reusablePointerCoords[0]
-            coord.clear()
-            coord.x = px
-            coord.y = py
-            coord.pressure = if (motionAction == MotionEvent.ACTION_DOWN || motionAction == MotionEvent.ACTION_MOVE) 1.0f else 0.0f
-            coord.size = 1.0f
-            if (motionAction == MotionEvent.ACTION_SCROLL) {
-                coord.setAxisValue(MotionEvent.AXIS_VSCROLL, vscroll / 120.0f)
-                coord.setAxisValue(MotionEvent.AXIS_HSCROLL, hscroll / 120.0f)
-            }
-
-            val downTime = if (motionAction == MotionEvent.ACTION_HOVER_MOVE ||
-                motionAction == MotionEvent.ACTION_SCROLL ||
-                mouseDownTimeMs == 0L
-            ) now else mouseDownTimeMs
-
-            val targetDisplayId = activeTargetDisplayId
-            // If stuck RecentsActivity (3 vertical bars) is open on AOSP Desktop, clicking outside its
-            // visual panel, right-clicking, or pressing mouse Back closes it immediately & cleanly!
-            if (targetDisplayId > Display.DEFAULT_DISPLAY && motionAction == MotionEvent.ACTION_DOWN) {
-                val recents = findVisibleRecentsTaskOnDisplay(targetDisplayId)
-                if (recents != null) {
-                    val (recTaskId, recBounds) = recents
-                    val isRightOrBack = (buttons and (Protocol.MOUSE_BTN_RIGHT or Protocol.MOUSE_BTN_BACK)) != 0
-                    val isFullscreenContainer = recBounds == null || recBounds.isEmpty ||
-                        (recBounds.left <= 0 && recBounds.top <= 0 &&
-                            recBounds.right >= displayWidth && recBounds.bottom >= displayHeight)
-                    val clickedOutside = if (!isFullscreenContainer) {
-                        !recBounds!!.contains(px.roundToInt(), py.roundToInt())
-                    } else {
-                        // One UI 9 RecentsActivity often uses a fullscreen root task around a centered blur panel
-                        px < displayWidth * 0.12f || px > displayWidth * 0.88f || py < displayHeight * 0.04f
-                    }
-                    if (isRightOrBack || clickedOutside) {
-                        dismissRecentsTaskById(recTaskId)
-                        return
-                    }
-                }
-            }
-
-            val effectiveButtons = if (asTouch) 0 else buttonState
-            val prevButtons = lastMouseButtonState
-            val changedButton = effectiveButtons xor prevButtons
-
-            if (!asTouch && motionAction == MotionEvent.ACTION_UP &&
-                changedButton != 0 && setActionButtonMethod != null
-            ) {
-                injectSingleMotionEvent(
-                    im, inject, downTime, now, MotionEvent.ACTION_BUTTON_RELEASE,
-                    effectiveButtons, source, targetDisplayId, changedButton
-                )
-                // Only emit ACTION_UP once all mouse buttons are released (preserves chorded drags)
-                if (effectiveButtons == 0) {
-                    injectSingleMotionEvent(
-                        im, inject, downTime, now, MotionEvent.ACTION_UP,
-                        0, source, targetDisplayId, 0
-                    )
-                }
-            } else if (!asTouch && motionAction == MotionEvent.ACTION_DOWN &&
-                changedButton != 0 && setActionButtonMethod != null
-            ) {
-                // Only emit ACTION_DOWN on first button press (preserves chorded drags)
-                if (prevButtons == 0) {
-                    injectSingleMotionEvent(
-                        im, inject, downTime, now, MotionEvent.ACTION_DOWN,
-                        effectiveButtons, source, targetDisplayId, 0
-                    )
-                }
-                injectSingleMotionEvent(
-                    im, inject, downTime, now, MotionEvent.ACTION_BUTTON_PRESS,
-                    effectiveButtons, source, targetDisplayId, changedButton
-                )
-            } else {
-                injectSingleMotionEvent(
-                    im, inject, downTime, now, motionAction,
-                    effectiveButtons, source, targetDisplayId, 0
-                )
-            }
-
-            if (motionAction == MotionEvent.ACTION_DOWN || motionAction == MotionEvent.ACTION_UP) {
-                lastMouseButtonState = effectiveButtons
-                if (effectiveButtons == 0) {
-                    mouseDownTimeMs = 0L
-                }
-            }
-        }
-    }
-
-    private fun injectSingleMotionEvent(
-        im: Any,
-        inject: Method,
-        downTime: Long,
-        eventTime: Long,
-        action: Int,
-        buttonState: Int,
-        source: Int,
-        displayId: Int,
-        actionButton: Int
-    ) {
-        val ev = MotionEvent.obtain(
-            downTime, eventTime, action, 1, reusablePointerProps, reusablePointerCoords, 0,
-            buttonState, 1.0f, 1.0f, 0, 0, source, 0
-        )
-        try {
-            if (actionButton != 0) {
-                setActionButtonMethod?.invoke(ev, actionButton)
-            }
-            setDisplayIdMethod?.invoke(ev, displayId)
-            inject.invoke(im, ev, INJECT_INPUT_EVENT_MODE_ASYNC)
-        } catch (t: Throwable) {
-            Log.w(TAG, "injectMouseEvent(action=$action) error: ${t.message}")
-        } finally {
-            ev.recycle()
-        }
     }
 
     override fun injectKeyEvent(action: Int, repeat: Int, androidKeyCode: Int, metaState: Int) {
@@ -1627,16 +1451,6 @@ class PrivilegedDisplayService : IPrivilegedDisplayService.Stub {
         } catch (t: Throwable) {
             Log.w(TAG, "injectKeyEvent error: ${t.message}")
         }
-    }
-
-    private fun buildAndroidButtonState(mask: Int): Int {
-        var st = 0
-        if ((mask and Protocol.MOUSE_BTN_LEFT) != 0) st = st or MotionEvent.BUTTON_PRIMARY
-        if ((mask and Protocol.MOUSE_BTN_RIGHT) != 0) st = st or MotionEvent.BUTTON_SECONDARY
-        if ((mask and Protocol.MOUSE_BTN_MIDDLE) != 0) st = st or MotionEvent.BUTTON_TERTIARY
-        if ((mask and Protocol.MOUSE_BTN_BACK) != 0) st = st or MotionEvent.BUTTON_BACK
-        if ((mask and Protocol.MOUSE_BTN_FORWARD) != 0) st = st or MotionEvent.BUTTON_FORWARD
-        return st
     }
 
     // =========================================================================

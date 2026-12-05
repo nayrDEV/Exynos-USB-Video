@@ -122,7 +122,6 @@ static void print_usage(const char *prog) {
             "  -f, --fullscreen        Start in borderless fullscreen mode\n"
             "  -n, --no-wait           Exit if no Samsung/AOA phone is connected (default: auto-wait)\n"
             "  -s, --vsync             Enable VSync (adds up to 1 frame latency; default: OFF)\n"
-            "  -t, --touch-mouse       Inject pointer clicks as TOUCHSCREEN instead of MOUSE\n"
             "  -b, --benchmark         Enable glass-to-glass latency benchmark overlay on connect\n"
             "  -d, --vaapi-dev <path>  DRM render node for VA-API (default: /dev/dri/renderD128)\n"
             "      --sw-decode         Force CPU HEVC decode instead of VA-API\n"
@@ -133,7 +132,6 @@ static void print_usage(const char *prog) {
             "  F11 or RightCtrl+F      Toggle Fullscreen\n"
             "  RightCtrl+B             Toggle Latency Benchmark Overlay on phone\n"
             "  RightCtrl+R             Request immediate HEVC IDR keyframe\n"
-            "  RightCtrl+T             Toggle Mouse vs Touchscreen injection mode\n"
             "  RightCtrl+Q             Disconnect & Quit\n",
             prog);
 }
@@ -144,7 +142,6 @@ int main(int argc, char **argv) {
         .fullscreen         = false,
         .vsync              = false,
         .force_sw_decode    = false,
-        .touch_mouse        = false,
         .benchmark_on_start = false,
         .verbose            = false,
         .aoa_description    = AOA_STR_DESC_MIRROR,
@@ -155,7 +152,6 @@ int main(int argc, char **argv) {
         { "fullscreen",  no_argument,       NULL, 'f' },
         { "no-wait",     no_argument,       NULL, 'n' },
         { "vsync",       no_argument,       NULL, 's' },
-        { "touch-mouse", no_argument,       NULL, 't' },
         { "benchmark",   no_argument,       NULL, 'b' },
         { "vaapi-dev",   required_argument, NULL, 'd' },
         { "sw-decode",   no_argument,       NULL, 1001 },
@@ -166,12 +162,11 @@ int main(int argc, char **argv) {
     };
 
     int opt;
-    while ((opt = getopt_long(argc, argv, "fnstbd:vh", long_opts, NULL)) != -1) {
+    while ((opt = getopt_long(argc, argv, "fnsbd:vh", long_opts, NULL)) != -1) {
         switch (opt) {
             case 'f': cfg.fullscreen = true; break;
             case 'n': cfg.wait_for_device = false; break;
             case 's': cfg.vsync = true; break;
-            case 't': cfg.touch_mouse = true; break;
             case 'b': cfg.benchmark_on_start = true; break;
             case 'd': cfg.vaapi_device = optarg; break;
             case 1001: cfg.force_sw_decode = true; break;
